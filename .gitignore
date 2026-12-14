@@ -1,0 +1,44 @@
+# Rust / Soroban
+target/
+Cargo.lock
+*.wasm
+*.optimized.wasm
+
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+appsettings.Development.json
+appsettings.Local.json
+*.pfx
+*.p12
+
+# Angular / Node
+node_modules/
+dist/
+.angular/
+.env
+.env.local
+*.env
+
+# Stellar secrets — never commit
+*.secret
+stellar_account.json
+deployer_keypair.json
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+
+# IDE
+.idea/
+.vscode/settings.json
+*.iml
+
+# Test results
+TestResults/
+coverage/
+lcov.info
