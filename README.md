@@ -4,8 +4,6 @@
 
 IoT sensors commit tamper-proof temperature logs as Merkle batches across every custody handoff. An AI backend detects excursions in real time. Parametric insurance payouts release automatically — no adjuster, no claim form. Anyone can scan a QR code and verify the unbroken condition of a shipment from factory to bedside.
 
-Built for the [Stellar Wave Program](https://www.drips.network/wave/stellar/repos) on Drips.
-
 ---
 
 ## The problem
@@ -193,8 +191,7 @@ For detailed setup instructions see [`docs/guides/development-setup.md`](docs/gu
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Issues labelled `good first issue` are
-a good starting point. Wave contributions welcome — this repo participates in
-the [Stellar Wave Program](https://www.drips.network/wave/stellar/repos).
+a good starting point.
 
 ## Security
 

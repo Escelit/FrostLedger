@@ -1,6 +1,6 @@
 # Contributing to FrostLedger
 
-Thank you for considering a contribution. FrostLedger is part of the Stellar Wave Program on Drips.
+Thank you for considering a contribution.
 
 ## Getting started
 
