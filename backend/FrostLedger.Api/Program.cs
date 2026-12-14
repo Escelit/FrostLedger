@@ -1,0 +1,112 @@
+using FrostLedger.Ingestor.Services;
+using FrostLedger.AnomalyDetector.Detectors;
+using Serilog;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// ── Logging ───────────────────────────────────────────────────────────────────
+
+builder.Host.UseSerilog((ctx, cfg) =>
+    cfg.ReadFrom.Configuration(ctx.Configuration)
+       .WriteTo.Console());
+
+// ── Services ──────────────────────────────────────────────────────────────────
+
+builder.Services.AddControllers();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(c =>
+{
+    c.SwaggerDoc("v1", new()
+    {
+        Title = "FrostLedger API",
+        Version = "v1",
+        Description = "On-chain cold chain integrity protocol on Stellar Soroban. " +
+                      "Ingest sensor readings, verify condition passports, trigger " +
+                      "parametric insurance payouts."
+    });
+    var xmlFile = $"{System.Reflection.Assembly.GetExecutingAssembly().GetName().Name}.xml";
+    var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
+    if (File.Exists(xmlPath)) c.IncludeXmlComments(xmlPath);
+});
+
+builder.Services.AddAuthentication("Bearer")
+    .AddJwtBearer(opts =>
+    {
+        opts.Authority = builder.Configuration["Auth:Authority"];
+        opts.Audience = builder.Configuration["Auth:Audience"];
+    });
+
+builder.Services.AddAuthorization();
+
+// FrostLedger services
+builder.Services.AddSingleton<BatchCommitOptions>(
+    _ => builder.Configuration
+        .GetSection("BatchCommit")
+        .Get<BatchCommitOptions>() ?? new BatchCommitOptions());
+
+builder.Services.AddSingleton<BatchCommitService>();
+builder.Services.AddSingleton<TemperatureExcursionDetector>();
+
+// Background service: flushes the batch buffer on a timer
+builder.Services.AddHostedService<BatchFlushWorker>();
+
+// ── Build ─────────────────────────────────────────────────────────────────────
+
+var app = builder.Build();
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(c =>
+    {
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "FrostLedger API v1");
+        c.RoutePrefix = string.Empty;
+    });
+}
+
+app.UseHttpsRedirection();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();
+
+app.Run();
+
+// ── Background worker ─────────────────────────────────────────────────────────
+
+public sealed class BatchFlushWorker : BackgroundService
+{
+    private readonly BatchCommitService _batcher;
+    private readonly BatchCommitOptions _options;
+    private readonly ILogger<BatchFlushWorker> _logger;
+
+    public BatchFlushWorker(
+        BatchCommitService batcher,
+        BatchCommitOptions options,
+        ILogger<BatchFlushWorker> logger)
+    {
+        _batcher = batcher;
+        _options = options;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _logger.LogInformation(
+            "BatchFlushWorker started. Window: {Window}s", _options.WindowSeconds);
+
+        using var timer = new PeriodicTimer(
+            TimeSpan.FromSeconds(_options.WindowSeconds));
+
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            try
+            {
+                await _batcher.FlushAllAsync(stoppingToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(ex, "BatchFlushWorker encountered an error");
+            }
+        }
+    }
+}
