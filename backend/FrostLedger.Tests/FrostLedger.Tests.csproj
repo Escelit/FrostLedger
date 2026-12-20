@@ -12,10 +12,11 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="FluentAssertions" Version="6.12.1" />
     <PackageReference Include="NSubstitute" Version="5.1.0" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.4" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\FrostLedger.Common\FrostLedger.Common.csproj" />
     <ProjectReference Include="..\FrostLedger.AnomalyDetector\FrostLedger.AnomalyDetector.csproj" />
+    <ProjectReference Include="..\FrostLedger.Ingestor\FrostLedger.Ingestor.csproj" />
   </ItemGroup>
 </Project>

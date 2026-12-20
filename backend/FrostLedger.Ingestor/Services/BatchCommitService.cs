@@ -17,40 +17,56 @@ namespace FrostLedger.Ingestor.Services;
 ///   4. Calls StellarClient.CommitBatch() to submit the root on-chain.
 ///   5. Persists the full reading set to PostgreSQL for audit exports.
 /// </summary>
+/// <summary>
+/// Optional hook to evaluate a batch of readings for anomalies before committing on-chain.
+/// </summary>
+public interface IBatchAnomalyEvaluator
+{
+    Task<bool> HasAnomaliesAsync(
+        string shipmentId,
+        IReadOnlyList<SensorReading> readings,
+        CancellationToken ct);
+}
+
 public sealed class BatchCommitService
 {
     private readonly ILogger<BatchCommitService> _logger;
     private readonly IStellarClient _stellar;
     private readonly IReadingRepository _repository;
     private readonly BatchCommitOptions _options;
+    private readonly IBatchAnomalyEvaluator? _anomalyEvaluator;
 
-    // Buffer: shipmentId → list of readings in current window
-    private readonly Dictionary<string, List<SensorReading>> _buffer = new();
+    // Buffer: shipmentId → buffered readings and whether any were flagged upstream
+    private readonly Dictionary<string, BufferedWindow> _buffer = new();
     private readonly Lock _lock = new();
 
     public BatchCommitService(
         ILogger<BatchCommitService> logger,
         IStellarClient stellar,
         IReadingRepository repository,
-        BatchCommitOptions options)
+        BatchCommitOptions options,
+        IBatchAnomalyEvaluator? anomalyEvaluator = null)
     {
         _logger = logger;
         _stellar = stellar;
         _repository = repository;
         _options = options;
+        _anomalyEvaluator = anomalyEvaluator;
     }
 
     /// <summary>Add a validated reading to the current window buffer.</summary>
-    public void Enqueue(SensorReading reading)
+    public void Enqueue(SensorReading reading, bool anomalyFlagged = false)
     {
         lock (_lock)
         {
-            if (!_buffer.TryGetValue(reading.ShipmentId, out var list))
+            if (!_buffer.TryGetValue(reading.ShipmentId, out var window))
             {
-                list = [];
-                _buffer[reading.ShipmentId] = list;
+                window = new BufferedWindow();
+                _buffer[reading.ShipmentId] = window;
             }
-            list.Add(reading);
+            window.Readings.Add(reading);
+            if (anomalyFlagged)
+                window.AnomalyFlagged = true;
         }
     }
 
@@ -60,23 +76,24 @@ public sealed class BatchCommitService
     /// </summary>
     public async Task FlushAllAsync(CancellationToken ct)
     {
-        Dictionary<string, List<SensorReading>> snapshot;
+        Dictionary<string, BufferedWindow> snapshot;
         lock (_lock)
         {
-            snapshot = new Dictionary<string, List<SensorReading>>(_buffer);
+            snapshot = new Dictionary<string, BufferedWindow>(_buffer);
             _buffer.Clear();
         }
 
-        foreach (var (shipmentId, readings) in snapshot)
+        foreach (var (shipmentId, window) in snapshot)
         {
-            if (readings.Count == 0) continue;
-            await CommitBatchAsync(shipmentId, readings, ct);
+            if (window.Readings.Count == 0) continue;
+            await CommitBatchAsync(shipmentId, window.Readings, window.AnomalyFlagged, ct);
         }
     }
 
     private async Task CommitBatchAsync(
         string shipmentId,
         List<SensorReading> readings,
+        bool flaggedInBuffer,
         CancellationToken ct)
     {
         try
@@ -99,10 +116,9 @@ public sealed class BatchCommitService
             var end     = readings.Max(r => r.Timestamp).ToUnixTimeSeconds();
             var legId   = readings.First().LegId;
 
-            // Anomaly flag is set by AnomalyDetector upstream; we check a
-            // shared flag on the reading (simplified — real impl uses a
-            // per-reading flag set before enqueue).
-            var anyFlagged = false;
+            var anyFlagged = flaggedInBuffer ||
+                (_anomalyEvaluator is not null &&
+                 await _anomalyEvaluator.HasAnomaliesAsync(shipmentId, readings, ct));
 
             var batchId = ComputeBatchId(shipmentId, legId, start);
 
@@ -137,12 +153,20 @@ public sealed class BatchCommitService
             {
                 if (!_buffer.TryGetValue(shipmentId, out var existing))
                 {
-                    existing = [];
+                    existing = new BufferedWindow();
                     _buffer[shipmentId] = existing;
                 }
-                existing.InsertRange(0, readings);
+                existing.Readings.InsertRange(0, readings);
+                if (flaggedInBuffer)
+                    existing.AnomalyFlagged = true;
             }
         }
+    }
+
+    private sealed class BufferedWindow
+    {
+        public List<SensorReading> Readings { get; } = [];
+        public bool AnomalyFlagged { get; set; }
     }
 
     private static string ComputeBatchId(string shipmentId, string legId, long periodStart)

@@ -1,38 +1,20 @@
+using System.Collections.Concurrent;
 using FrostLedger.Common.Models;
 using Microsoft.Extensions.Logging;
 
 namespace FrostLedger.AnomalyDetector.Detectors;
 
 /// <summary>
-/// Detects temperature excursions in a stream of sensor readings.
+/// Detects temperature excursions, humidity excursions, shock events,
+/// sensor flatlines, and custody gaps in streams of sensor readings.
 ///
-/// An excursion is defined as one or more consecutive readings outside
-/// the shipment's allowed [TempMinCelsius, TempMaxCelsius] range.
-///
-/// The detector also applies three heuristic rules:
-///
-/// 1. <b>Predictive warning</b>: if the temperature trend (linear regression
-///    over the last <see cref="TrendWindowSize"/> readings) projects to exit
-///    the allowed range within <see cref="PredictiveLeadSeconds"/> seconds,
-///    a warning event is raised before an actual breach occurs.
-///
-/// 2. <b>Sensor flatline</b>: if the last <see cref="FlatlineWindowSize"/>
-///    readings are identical to 3 decimal places, a SensorTamper event is
-///    raised (real sensors always have micro-noise).
-///
-/// 3. <b>Gap detection</b>: if the time between consecutive readings exceeds
-///    <see cref="ShipmentConfig.MaxReadingGapSeconds"/>, a CustodyGap event
-///    is raised.
+/// State is isolated per shipment ID and thread-safe, so a single detector
+/// instance can safely process concurrent streams for multiple shipments.
 /// </summary>
 public sealed class TemperatureExcursionDetector
 {
     private readonly ILogger<TemperatureExcursionDetector> _logger;
-
-    // Sliding window of recent readings for trend analysis
-    private readonly Queue<SensorReading> _window = new();
-
-    private SensorReading? _excursionStart;
-    private double _excursionPeakDeviation;
+    private readonly ConcurrentDictionary<string, ShipmentState> _states = new();
 
     public const int TrendWindowSize = 10;
     public const int FlatlineWindowSize = 5;
@@ -45,22 +27,34 @@ public sealed class TemperatureExcursionDetector
 
     /// <summary>
     /// Analyse a single reading against the shipment config.
-    /// Returns zero or more breach/warning events.
+    /// Returns zero or more breach events.
     /// </summary>
     public IReadOnlyList<BreachEvent> Analyse(
+        SensorReading reading,
+        ShipmentConfig config)
+    {
+        var state = _states.GetOrAdd(config.ShipmentId, _ => new ShipmentState());
+        lock (state.SyncRoot)
+        {
+            return AnalyseCore(state, reading, config);
+        }
+    }
+
+    private IReadOnlyList<BreachEvent> AnalyseCore(
+        ShipmentState state,
         SensorReading reading,
         ShipmentConfig config)
     {
         var events = new List<BreachEvent>();
 
         // Maintain sliding window
-        _window.Enqueue(reading);
-        if (_window.Count > TrendWindowSize)
-            _window.Dequeue();
+        state.Window.Enqueue(reading);
+        if (state.Window.Count > TrendWindowSize)
+            state.Window.Dequeue();
 
         // 1. Gap detection
-        var prev = _window.Count >= 2
-            ? _window.Reverse().Skip(1).First()
+        var prev = state.Window.Count >= 2
+            ? state.Window.Reverse().Skip(1).First()
             : null;
 
         if (prev is not null)
@@ -82,9 +76,9 @@ public sealed class TemperatureExcursionDetector
         }
 
         // 2. Sensor flatline detection
-        if (_window.Count >= FlatlineWindowSize)
+        if (state.Window.Count >= FlatlineWindowSize)
         {
-            var recent = _window.TakeLast(FlatlineWindowSize).ToList();
+            var recent = state.Window.TakeLast(FlatlineWindowSize).ToList();
             var allSame = recent.All(r =>
                 Math.Abs(r.TemperatureCelsius - recent[0].TemperatureCelsius) < 0.001 &&
                 Math.Abs(r.HumidityPercent - recent[0].HumidityPercent) < 0.001);
@@ -108,10 +102,10 @@ public sealed class TemperatureExcursionDetector
 
         if (deviation > 0)
         {
-            if (_excursionStart is null)
+            if (state.TempExcursionStart is null)
             {
-                _excursionStart = reading;
-                _excursionPeakDeviation = deviation;
+                state.TempExcursionStart = reading;
+                state.TempPeakDeviation = deviation;
                 _logger.LogWarning(
                     "Temperature excursion started on shipment {ShipmentId}: {Temp:F2}°C (allowed {Min}–{Max}°C)",
                     config.ShipmentId, reading.TemperatureCelsius,
@@ -119,32 +113,84 @@ public sealed class TemperatureExcursionDetector
             }
             else
             {
-                _excursionPeakDeviation = Math.Max(_excursionPeakDeviation, deviation);
+                state.TempPeakDeviation = Math.Max(state.TempPeakDeviation, deviation);
             }
         }
-        else if (_excursionStart is not null)
+        else if (state.TempExcursionStart is not null)
         {
             // Excursion ended
-            var duration = reading.Timestamp - _excursionStart.Timestamp;
+            var duration = reading.Timestamp - state.TempExcursionStart.Timestamp;
             _logger.LogInformation(
                 "Temperature excursion ended on shipment {ShipmentId}: duration {Duration}, peak deviation {Dev:F2}°C",
-                config.ShipmentId, duration, _excursionPeakDeviation);
+                config.ShipmentId, duration, state.TempPeakDeviation);
 
             events.Add(CreateBreachEvent(
                 reading, config,
                 BreachType.TemperatureExcursion,
-                _excursionStart.Timestamp, reading.Timestamp,
-                _excursionPeakDeviation,
-                CalculateConfidence(duration, _excursionPeakDeviation)));
+                state.TempExcursionStart.Timestamp, reading.Timestamp,
+                state.TempPeakDeviation,
+                CalculateConfidence(duration, state.TempPeakDeviation)));
 
-            _excursionStart = null;
-            _excursionPeakDeviation = 0;
+            state.TempExcursionStart = null;
+            state.TempPeakDeviation = 0;
         }
 
-        // 4. Predictive warning (does not create a formal breach, only logs)
-        if (_window.Count >= 3)
+        // 4. Humidity excursion
+        var humidityDeviation = reading.HumidityPercent > config.HumidityMaxPercent
+            ? reading.HumidityPercent - config.HumidityMaxPercent
+            : 0;
+
+        if (humidityDeviation > 0)
         {
-            var projected = ProjectedTempInSeconds(_window.ToList(), PredictiveLeadSeconds);
+            if (state.HumidityExcursionStart is null)
+            {
+                state.HumidityExcursionStart = reading;
+                state.HumidityPeakDeviation = humidityDeviation;
+                _logger.LogWarning(
+                    "Humidity excursion started on shipment {ShipmentId}: {Hum:F1}% (max {Max}%)",
+                    config.ShipmentId, reading.HumidityPercent, config.HumidityMaxPercent);
+            }
+            else
+            {
+                state.HumidityPeakDeviation = Math.Max(state.HumidityPeakDeviation, humidityDeviation);
+            }
+        }
+        else if (state.HumidityExcursionStart is not null)
+        {
+            var duration = reading.Timestamp - state.HumidityExcursionStart.Timestamp;
+            events.Add(CreateBreachEvent(
+                reading, config,
+                BreachType.HumidityExcursion,
+                state.HumidityExcursionStart.Timestamp, reading.Timestamp,
+                state.HumidityPeakDeviation,
+                CalculateConfidence(duration, state.HumidityPeakDeviation)));
+
+            state.HumidityExcursionStart = null;
+            state.HumidityPeakDeviation = 0;
+        }
+
+        // 5. Shock event
+        if (config.ShockThresholdGForce.HasValue &&
+            reading.ShockGForce.HasValue &&
+            reading.ShockGForce.Value > config.ShockThresholdGForce.Value)
+        {
+            var shockExcess = reading.ShockGForce.Value - config.ShockThresholdGForce.Value;
+            _logger.LogWarning(
+                "Shock event detected on shipment {ShipmentId}: {Shock:F2}g (max {Max:F2}g)",
+                config.ShipmentId, reading.ShockGForce.Value, config.ShockThresholdGForce.Value);
+
+            events.Add(CreateBreachEvent(
+                reading, config,
+                BreachType.ShockEvent,
+                reading.Timestamp, reading.Timestamp,
+                shockExcess,
+                0.98));
+        }
+
+        // 6. Predictive warning (does not create a formal breach, only logs)
+        if (state.Window.Count >= 3)
+        {
+            var projected = ProjectedTempInSeconds(state.Window.ToList(), PredictiveLeadSeconds);
             if (projected.HasValue && ComputeDeviation(projected.Value, config) > 0)
             {
                 _logger.LogWarning(
@@ -227,5 +273,15 @@ public sealed class TemperatureExcursionDetector
             EvidenceHash = evidenceHash,
             ConfidenceScore = confidence,
         };
+    }
+
+    private sealed class ShipmentState
+    {
+        public object SyncRoot { get; } = new();
+        public Queue<SensorReading> Window { get; } = new();
+        public SensorReading? TempExcursionStart { get; set; }
+        public double TempPeakDeviation { get; set; }
+        public SensorReading? HumidityExcursionStart { get; set; }
+        public double HumidityPeakDeviation { get; set; }
     }
 }
