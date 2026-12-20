@@ -1,3 +1,4 @@
+using FrostLedger.Common.Crypto;
 using FrostLedger.Common.Models;
 using FrostLedger.Ingestor.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -20,15 +21,18 @@ public sealed class IngestController : ControllerBase
 {
     private readonly BatchCommitService _batcher;
     private readonly IDeviceRegistry _devices;
+    private readonly IDeviceSignatureVerifier _verifier;
     private readonly ILogger<IngestController> _logger;
 
     public IngestController(
         BatchCommitService batcher,
         IDeviceRegistry devices,
+        IDeviceSignatureVerifier verifier,
         ILogger<IngestController> logger)
     {
         _batcher = batcher;
         _devices = devices;
+        _verifier = verifier;
         _logger = logger;
     }
 
@@ -53,7 +57,7 @@ public sealed class IngestController : ControllerBase
             return Unauthorized(new { error = "Unknown device" });
         }
 
-        if (!ValidateSignature(reading, deviceKey))
+        if (!_verifier.Verify(reading, deviceKey))
         {
             _logger.LogWarning("Invalid signature from device {DeviceId}", reading.DeviceId);
             return Unauthorized(new { error = "Invalid device signature" });
@@ -89,36 +93,14 @@ public sealed class IngestController : ControllerBase
         foreach (var reading in readings)
         {
             var deviceKey = await _devices.GetPublicKeyAsync(reading.DeviceId, ct);
-            if (deviceKey is null || !ValidateSignature(reading, deviceKey))
+            if (deviceKey is null || !_verifier.Verify(reading, deviceKey))
                 continue;
 
             _batcher.Enqueue(reading);
             accepted++;
         }
 
-        return Accepted(new { total = readings.Count, accepted });
-    }
-
-    private static bool ValidateSignature(SensorReading reading, string publicKeyBase64)
-    {
-        try
-        {
-            var payload = System.Text.Encoding.UTF8.GetBytes(
-                $"{reading.ReadingId}:{reading.ShipmentId}:{reading.Timestamp:O}:" +
-                $"{reading.TemperatureCelsius:F4}:{reading.HumidityPercent:F4}");
-
-            var pubKeyBytes = Convert.FromBase64String(publicKeyBase64);
-            var sigBytes = Convert.FromBase64String(reading.DeviceSignatureBase64);
-
-            // Ed25519 verification via NSec or BouncyCastle in production
-            // Stubbed here — real implementation plugs in an Ed25519 library
-            _ = payload; _ = pubKeyBytes; _ = sigBytes;
-            return true; // TODO: replace with real Ed25519.Verify(payload, sigBytes, pubKeyBytes)
-        }
-        catch
-        {
-            return false;
-        }
+        return Accepted(new { total = readings.Count, accepted, rejected = readings.Count - accepted });
     }
 }
 

@@ -1,3 +1,4 @@
+using FrostLedger.Common.Crypto;
 using FrostLedger.Ingestor.Services;
 using FrostLedger.AnomalyDetector.Detectors;
 using Serilog;
@@ -44,6 +45,7 @@ builder.Services.AddSingleton<BatchCommitOptions>(
         .GetSection("BatchCommit")
         .Get<BatchCommitOptions>() ?? new BatchCommitOptions());
 
+builder.Services.AddSingleton<IDeviceSignatureVerifier, Ed25519DeviceSignatureVerifier>();
 builder.Services.AddSingleton<BatchCommitService>();
 builder.Services.AddSingleton<TemperatureExcursionDetector>();
 
