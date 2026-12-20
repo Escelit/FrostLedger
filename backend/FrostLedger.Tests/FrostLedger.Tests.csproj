@@ -18,5 +18,6 @@
     <ProjectReference Include="..\FrostLedger.Common\FrostLedger.Common.csproj" />
     <ProjectReference Include="..\FrostLedger.AnomalyDetector\FrostLedger.AnomalyDetector.csproj" />
     <ProjectReference Include="..\FrostLedger.Ingestor\FrostLedger.Ingestor.csproj" />
+    <ProjectReference Include="..\FrostLedger.AuditService\FrostLedger.AuditService.csproj" />
   </ItemGroup>
 </Project>

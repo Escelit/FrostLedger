@@ -1,3 +1,4 @@
+using FrostLedger.AuditService.Reports;
 using FrostLedger.Common.Crypto;
 using FrostLedger.Ingestor.Services;
 using FrostLedger.AnomalyDetector.Detectors;
@@ -48,6 +49,7 @@ builder.Services.AddSingleton<BatchCommitOptions>(
 builder.Services.AddSingleton<IDeviceSignatureVerifier, Ed25519DeviceSignatureVerifier>();
 builder.Services.AddSingleton<BatchCommitService>();
 builder.Services.AddSingleton<TemperatureExcursionDetector>();
+builder.Services.AddSingleton<AuditReportGenerator>();
 
 // Background service: flushes the batch buffer on a timer
 builder.Services.AddHostedService<BatchFlushWorker>();
