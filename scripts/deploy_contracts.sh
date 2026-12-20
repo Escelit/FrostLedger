@@ -116,7 +116,7 @@ stellar contract invoke --id "$BREACH_ORACLE_ID" \
 stellar contract invoke --id "$INSURANCE_VAULT_ID" \
   --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
-  -- init --admin "$DEPLOYER_PUBLIC" --usdc_token "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
+  -- init --admin "$DEPLOYER_PUBLIC" --usdc_token "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA" --breach_oracle "$BREACH_ORACLE_ID"
 
 # ── Write addresses to .env.contracts ────────────────────────────────────────
 

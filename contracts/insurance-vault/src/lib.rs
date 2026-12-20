@@ -32,8 +32,51 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env, Symbol,
+    contract, contractclient, contractimpl, contracttype, symbol_short, token, Address, BytesN,
+    Env, Symbol,
 };
+
+// ── Cross-contract interface to BreachOracle ──────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OracleBreachType {
+    TemperatureExcursion,
+    HumidityExcursion,
+    ShockEvent,
+    CustodyGap,
+    SensorTamper,
+    MktExceeded,
+}
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OracleBreachStatus {
+    Reported,
+    Disputed,
+    Confirmed,
+    Overturned,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct OracleBreachRecord {
+    pub breach_id: BytesN<32>,
+    pub shipment_id: BytesN<32>,
+    pub leg_id: BytesN<32>,
+    pub breach_type: OracleBreachType,
+    pub duration_seconds: u32,
+    pub max_deviation: i32,
+    pub evidence_hash: BytesN<32>,
+    pub reported_at: u64,
+    pub status: OracleBreachStatus,
+}
+
+#[contractclient(name = "BreachOracleClient")]
+pub trait BreachOracleInterface {
+    fn is_breach_actionable(env: Env, breach_id: BytesN<32>) -> bool;
+    fn get_breach(env: Env, breach_id: BytesN<32>) -> OracleBreachRecord;
+}
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -42,6 +85,7 @@ use soroban_sdk::{
 pub enum DataKey {
     Admin,
     UsdcToken,
+    BreachOracle,
     Policy(BytesN<32>),
 }
 
@@ -90,6 +134,8 @@ const EVT_CREATED: Symbol = symbol_short!("CREATED");
 const EVT_ACTIVE: Symbol = symbol_short!("ACTIVE");
 const EVT_PAYOUT: Symbol = symbol_short!("PAYOUT");
 const EVT_EXPIRED: Symbol = symbol_short!("EXPIRED");
+const EVT_CANCEL: Symbol = symbol_short!("CANCEL");
+const EVT_ORACLE: Symbol = symbol_short!("ORACLE");
 
 // ── Contract ──────────────────────────────────────────────────────────────────
 
@@ -98,7 +144,7 @@ pub struct InsuranceVault;
 
 #[contractimpl]
 impl InsuranceVault {
-    pub fn init(env: Env, admin: Address, usdc_token: Address) {
+    pub fn init(env: Env, admin: Address, usdc_token: Address, breach_oracle: Address) {
         if env.storage().persistent().has(&DataKey::Admin) {
             panic!("already initialised");
         }
@@ -106,6 +152,18 @@ impl InsuranceVault {
         env.storage()
             .persistent()
             .set(&DataKey::UsdcToken, &usdc_token);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BreachOracle, &breach_oracle);
+    }
+
+    /// Update the trusted BreachOracle contract address. Only admin may call this.
+    pub fn set_breach_oracle(env: Env, breach_oracle: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BreachOracle, &breach_oracle);
+        env.events().publish((EVT_ORACLE,), breach_oracle);
     }
 
     /// Create a policy and fund the vault.
@@ -203,28 +261,29 @@ impl InsuranceVault {
     /// Trigger a parametric payout.
     ///
     /// Anyone may call this once a qualifying breach is actionable
-    /// (confirmed or past the dispute window). The contract verifies:
+    /// (confirmed or past the dispute window). The contract queries the
+    /// trusted `BreachOracle` configured on this vault and verifies:
     ///   1. The policy is `Active`.
     ///   2. The breach belongs to this policy's shipment.
     ///   3. The breach duration meets the policy's minimum threshold.
     ///
     /// On success, `payout_stroops` transfers to the beneficiary and
     /// `premium_stroops` transfers to the insurer.
-    pub fn trigger_payout(
-        env: Env,
-        policy_id: BytesN<32>,
-        breach_id: BytesN<32>,
-        // BreachOracle contract address — passed in so the vault is not hard-coded
-        breach_oracle: Address,
-    ) -> Policy {
+    pub fn trigger_payout(env: Env, policy_id: BytesN<32>, breach_id: BytesN<32>) -> Policy {
         let mut policy = Self::get_policy_internal(&env, &policy_id);
 
         if policy.status != PolicyStatus::Active {
             panic!("policy is not Active");
         }
 
-        // Cross-contract call to BreachOracle to get breach details
-        let oracle_client = breach_oracle::BreachOracleClient::new(&env, &breach_oracle);
+        let breach_oracle: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BreachOracle)
+            .expect("breach oracle not configured");
+
+        // Cross-contract call to trusted BreachOracle
+        let oracle_client = BreachOracleClient::new(&env, &breach_oracle);
 
         // Verify the breach is actionable (confirmed or past dispute window)
         let actionable = oracle_client.is_breach_actionable(&breach_id);
@@ -306,6 +365,39 @@ impl InsuranceVault {
         policy
     }
 
+    /// Cancel an unfunded/unactivated policy before premium payment.
+    ///
+    /// Only the insurer may cancel, and only while in `Created` status.
+    /// Returns `payout_stroops` to the insurer.
+    pub fn cancel_policy(env: Env, policy_id: BytesN<32>) -> Policy {
+        let mut policy = Self::get_policy_internal(&env, &policy_id);
+        policy.insurer.require_auth();
+
+        if policy.status != PolicyStatus::Created {
+            panic!("policy is not in Created status");
+        }
+
+        let usdc: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UsdcToken)
+            .expect("not initialised");
+        let token_client = token::Client::new(&env, &usdc);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &policy.insurer,
+            &policy.payout_stroops,
+        );
+
+        policy.status = PolicyStatus::Cancelled;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        env.events()
+            .publish((EVT_CANCEL, policy_id), policy.clone());
+        policy
+    }
+
     // ── Queries ───────────────────────────────────────────────────────────────
 
     pub fn get_policy(env: Env, policy_id: BytesN<32>) -> Policy {
@@ -347,17 +439,21 @@ mod tests {
         BytesN::from_array(env, &[seed; 32])
     }
 
-    fn setup(env: &Env) -> (Address, Address, Address) {
+    fn setup(env: &Env) -> (Address, Address, Address, Address) {
         let admin = Address::generate(env);
         let token_admin = Address::generate(env);
         let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
         let usdc = token_id.address();
 
-        let contract_id = env.register_contract(None, InsuranceVault);
-        let client = InsuranceVaultClient::new(env, &contract_id);
-        client.init(&admin, &usdc);
+        let oracle_id = env.register(breach_oracle::BreachOracle, ());
+        let oracle_client = breach_oracle::BreachOracleClient::new(env, &oracle_id);
+        oracle_client.init(&admin, &86400u32);
 
-        (contract_id, admin, usdc)
+        let contract_id = env.register(InsuranceVault, ());
+        let client = InsuranceVaultClient::new(env, &contract_id);
+        client.init(&admin, &usdc, &oracle_id);
+
+        (contract_id, admin, usdc, oracle_id)
     }
 
     #[test]
@@ -365,7 +461,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let (contract_id, admin, usdc) = setup(&env);
+        let (contract_id, _admin, usdc, _oracle_id) = setup(&env);
         let client = InsuranceVaultClient::new(&env, &contract_id);
 
         let insurer = Address::generate(&env);
@@ -399,7 +495,7 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let (contract_id, _admin, usdc) = setup(&env);
+        let (contract_id, _admin, usdc, _oracle_id) = setup(&env);
         let client = InsuranceVaultClient::new(&env, &contract_id);
 
         let insurer = Address::generate(&env);
@@ -423,5 +519,136 @@ mod tests {
 
         let expired = client.expire_policy(&id(&env, 10));
         assert_eq!(expired.status, PolicyStatus::Expired);
+    }
+
+    #[test]
+    fn test_trigger_payout_after_dispute_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (contract_id, _admin, usdc, oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &contract_id);
+        let oracle_client = breach_oracle::BreachOracleClient::new(&env, &oracle_id);
+        let token_client = TokenClient::new(&env, &usdc);
+
+        let insurer = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        let shipper = Address::generate(&env);
+        let sac = StellarAssetClient::new(&env, &usdc);
+        sac.mint(&insurer, &100_000_000i128);
+        sac.mint(&shipper, &10_000_000i128);
+
+        let policy_id = id(&env, 20);
+        let shipment_id = id(&env, 21);
+        let breach_id = id(&env, 22);
+
+        client.create_policy(
+            &policy_id,
+            &shipment_id,
+            &insurer,
+            &beneficiary,
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
+        client.pay_premium(&policy_id, &shipper);
+
+        oracle_client.report_breach(
+            &breach_id,
+            &shipment_id,
+            &id(&env, 23),
+            &breach_oracle::BreachType::TemperatureExcursion,
+            &3600u32,
+            &45i32,
+            &id(&env, 24),
+        );
+
+        // Advance past 86400s dispute window
+        env.ledger().with_mut(|l| {
+            l.timestamp += 86401;
+        });
+
+        let paid = client.trigger_payout(&policy_id, &breach_id);
+        assert_eq!(paid.status, PolicyStatus::PaidOut);
+        assert_eq!(paid.triggering_breach_id, Some(breach_id));
+        assert_eq!(token_client.balance(&beneficiary), 100_000_000i128);
+        assert_eq!(token_client.balance(&insurer), 10_000_000i128);
+    }
+
+    #[test]
+    #[should_panic(expected = "breach is not yet actionable")]
+    fn test_trigger_payout_rejects_unactionable_breach() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (contract_id, _admin, usdc, oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &contract_id);
+        let oracle_client = breach_oracle::BreachOracleClient::new(&env, &oracle_id);
+
+        let insurer = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        let shipper = Address::generate(&env);
+        let sac = StellarAssetClient::new(&env, &usdc);
+        sac.mint(&insurer, &100_000_000i128);
+        sac.mint(&shipper, &10_000_000i128);
+
+        let policy_id = id(&env, 30);
+        let shipment_id = id(&env, 31);
+        let breach_id = id(&env, 32);
+
+        client.create_policy(
+            &policy_id,
+            &shipment_id,
+            &insurer,
+            &beneficiary,
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
+        client.pay_premium(&policy_id, &shipper);
+
+        oracle_client.report_breach(
+            &breach_id,
+            &shipment_id,
+            &id(&env, 33),
+            &breach_oracle::BreachType::TemperatureExcursion,
+            &3600u32,
+            &45i32,
+            &id(&env, 34),
+        );
+
+        // Still inside dispute window -> must panic
+        client.trigger_payout(&policy_id, &breach_id);
+    }
+
+    #[test]
+    fn test_cancel_policy_refunds_insurer() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (contract_id, _admin, usdc, _oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &contract_id);
+        let token_client = TokenClient::new(&env, &usdc);
+
+        let insurer = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        let sac = StellarAssetClient::new(&env, &usdc);
+        sac.mint(&insurer, &100_000_000i128);
+
+        let policy_id = id(&env, 40);
+        client.create_policy(
+            &policy_id,
+            &id(&env, 41),
+            &insurer,
+            &beneficiary,
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
+        assert_eq!(token_client.balance(&insurer), 0);
+
+        let cancelled = client.cancel_policy(&policy_id);
+        assert_eq!(cancelled.status, PolicyStatus::Cancelled);
+        assert_eq!(token_client.balance(&insurer), 100_000_000i128);
     }
 }

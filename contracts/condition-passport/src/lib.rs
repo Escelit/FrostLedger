@@ -91,22 +91,11 @@ impl ConditionPassport {
     ///
     /// Only the admin (backend oracle) may call this. The `batch_id` should
     /// be `sha256(shipment_id || leg_id || period_start)`.
-    pub fn commit_batch(
-        env: Env,
-        batch_id: BytesN<32>,
-        shipment_id: BytesN<32>,
-        leg_id: BytesN<32>,
-        merkle_root: BytesN<32>,
-        reading_count: u32,
-        min_temp_decidegrees: i32,
-        max_temp_decidegrees: i32,
-        min_humidity_decidegrees: u32,
-        max_humidity_decidegrees: u32,
-        period_start: u64,
-        period_end: u64,
-        anomaly_flagged: bool,
-    ) -> BatchCommitment {
+    pub fn commit_batch(env: Env, commitment: BatchCommitment) -> BatchCommitment {
         Self::require_admin(&env);
+
+        let batch_id = commitment.batch_id.clone();
+        let shipment_id = commitment.shipment_id.clone();
 
         if env
             .storage()
@@ -116,24 +105,13 @@ impl ConditionPassport {
             panic!("batch_id already committed");
         }
 
-        if period_start >= period_end {
-            panic!("period_start must precede period_end");
+        if commitment.reading_count == 0 {
+            panic!("reading_count must be positive");
         }
 
-        let commitment = BatchCommitment {
-            batch_id: batch_id.clone(),
-            shipment_id: shipment_id.clone(),
-            leg_id,
-            merkle_root,
-            reading_count,
-            min_temp_decidegrees,
-            max_temp_decidegrees,
-            min_humidity_decidegrees,
-            max_humidity_decidegrees,
-            period_start,
-            period_end,
-            anomaly_flagged,
-        };
+        if commitment.period_start >= commitment.period_end {
+            panic!("period_start must precede period_end");
+        }
 
         env.storage()
             .persistent()
@@ -223,20 +201,20 @@ mod tests {
         let admin = Address::generate(&env);
         client.init(&admin);
 
-        let commitment = client.commit_batch(
-            &id(&env, 1),
-            &id(&env, 2),
-            &id(&env, 3),
-            &id(&env, 4),
-            &100u32,
-            &20i32,
-            &75i32,
-            &400u32,
-            &650u32,
-            &1000u64,
-            &1300u64,
-            &false,
-        );
+        let commitment = client.commit_batch(&BatchCommitment {
+            batch_id: id(&env, 1),
+            shipment_id: id(&env, 2),
+            leg_id: id(&env, 3),
+            merkle_root: id(&env, 4),
+            reading_count: 100u32,
+            min_temp_decidegrees: 20i32,
+            max_temp_decidegrees: 75i32,
+            min_humidity_decidegrees: 400u32,
+            max_humidity_decidegrees: 650u32,
+            period_start: 1000u64,
+            period_end: 1300u64,
+            anomaly_flagged: false,
+        });
 
         assert_eq!(commitment.reading_count, 100);
         assert!(!commitment.anomaly_flagged);
@@ -275,20 +253,20 @@ mod tests {
         let shipment_id = id(&env, 20);
 
         for i in 0u8..3 {
-            client.commit_batch(
-                &id(&env, 30 + i),
-                &shipment_id,
-                &id(&env, 40 + i),
-                &id(&env, 50 + i),
-                &50u32,
-                &25i32,
-                &70i32,
-                &300u32,
-                &600u32,
-                &(1000u64 + i as u64 * 300),
-                &(1300u64 + i as u64 * 300),
-                &false,
-            );
+            client.commit_batch(&BatchCommitment {
+                batch_id: id(&env, 30 + i),
+                shipment_id: shipment_id.clone(),
+                leg_id: id(&env, 40 + i),
+                merkle_root: id(&env, 50 + i),
+                reading_count: 50u32,
+                min_temp_decidegrees: 25i32,
+                max_temp_decidegrees: 70i32,
+                min_humidity_decidegrees: 300u32,
+                max_humidity_decidegrees: 600u32,
+                period_start: 1000u64 + i as u64 * 300,
+                period_end: 1300u64 + i as u64 * 300,
+                anomaly_flagged: false,
+            });
         }
 
         let batches = client.get_shipment_batches(&shipment_id);
