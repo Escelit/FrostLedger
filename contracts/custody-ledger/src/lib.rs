@@ -26,8 +26,52 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    Symbol, Vec,
 };
+
+// ── Cross-contract interface to ShipmentRegistry ─────────────────────────────
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RegistryShipmentStatus {
+    Registered,
+    InTransit,
+    Delivered,
+    Breached,
+    Recalled,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RegistryShipmentState {
+    pub shipment_id: BytesN<32>,
+    pub manufacturer: Address,
+    pub product_hash: BytesN<32>,
+    pub temp_min_decidegrees: i32,
+    pub temp_max_decidegrees: i32,
+    pub humidity_max_decidegrees: u32,
+    pub created_at: u64,
+    pub status: RegistryShipmentStatus,
+    pub breach_count: u32,
+    pub current_custodian: Address,
+}
+
+#[contractclient(name = "ShipmentRegistryClient")]
+pub trait ShipmentRegistryInterface {
+    fn get_shipment(env: Env, shipment_id: BytesN<32>) -> RegistryShipmentState;
+    fn update_custodian(
+        env: Env,
+        shipment_id: BytesN<32>,
+        new_custodian: Address,
+        new_status: RegistryShipmentStatus,
+    );
+}
+
+// ── TTL constants ─────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -35,6 +79,7 @@ use soroban_sdk::{
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    ShipmentRegistry,
     Handoff(BytesN<32>),
     ShipmentHandoffs(BytesN<32>),
     HandoffCounter,
@@ -88,9 +133,22 @@ impl CustodyLedger {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage()
             .persistent()
             .set(&DataKey::HandoffCounter, &0u64);
+        env.storage().persistent().extend_ttl(&DataKey::HandoffCounter, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Link the ShipmentRegistry contract for custodian validation and updates.
+    pub fn set_shipment_registry(env: Env, shipment_registry: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ShipmentRegistry, &shipment_registry);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ShipmentRegistry, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Initiate a custody handoff.
@@ -116,6 +174,18 @@ impl CustodyLedger {
             panic!("handoff_id already exists");
         }
 
+        if let Some(registry) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(&env, &registry);
+            let shipment = client.get_shipment(&shipment_id);
+            if shipment.current_custodian != from {
+                panic!("from is not the current custodian");
+            }
+        }
+
         let handoff = Handoff {
             handoff_id: handoff_id.clone(),
             shipment_id: shipment_id.clone(),
@@ -127,20 +197,20 @@ impl CustodyLedger {
             status: HandoffStatus::Pending,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Handoff(handoff_id.clone()), &handoff);
+        let h_key = DataKey::Handoff(handoff_id.clone());
+        env.storage().persistent().set(&h_key, &handoff);
+        env.storage().persistent().extend_ttl(&h_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         // Append to per-shipment index
+        let s_key = DataKey::ShipmentHandoffs(shipment_id);
         let mut list: Vec<BytesN<32>> = env
             .storage()
             .persistent()
-            .get(&DataKey::ShipmentHandoffs(shipment_id.clone()))
+            .get(&s_key)
             .unwrap_or(Vec::new(&env));
         list.push_back(handoff_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::ShipmentHandoffs(shipment_id), &list);
+        env.storage().persistent().set(&s_key, &list);
+        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         let count: u64 = env
             .storage()
@@ -150,6 +220,7 @@ impl CustodyLedger {
         env.storage()
             .persistent()
             .set(&DataKey::HandoffCounter, &(count + 1));
+        env.storage().persistent().extend_ttl(&DataKey::HandoffCounter, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         env.events()
             .publish((EVT_INITIATED, handoff_id), handoff.clone());
@@ -168,9 +239,23 @@ impl CustodyLedger {
         handoff.status = HandoffStatus::Accepted;
         handoff.resolved_at = Some(env.ledger().timestamp());
 
-        env.storage()
+        let h_key = DataKey::Handoff(handoff_id.clone());
+        env.storage().persistent().set(&h_key, &handoff);
+        env.storage().persistent().extend_ttl(&h_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        if let Some(registry) = env
+            .storage()
             .persistent()
-            .set(&DataKey::Handoff(handoff_id.clone()), &handoff);
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(&env, &registry);
+            client.update_custodian(
+                &handoff.shipment_id,
+                &handoff.to,
+                &RegistryShipmentStatus::InTransit,
+            );
+        }
+
         env.events()
             .publish((EVT_ACCEPTED, handoff_id), handoff.clone());
         handoff
@@ -240,6 +325,7 @@ impl CustodyLedger {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     fn get_handoff_internal(env: &Env, handoff_id: &BytesN<32>) -> Handoff {

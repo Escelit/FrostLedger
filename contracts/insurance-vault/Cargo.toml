@@ -13,6 +13,8 @@ soroban-sdk = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 breach-oracle = { path = "../breach-oracle" }
+shipment-registry = { path = "../shipment-registry" }
+custody-ledger = { path = "../custody-ledger" }
 
 [features]
 testutils = ["soroban-sdk/testutils"]

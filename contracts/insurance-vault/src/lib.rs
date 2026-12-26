@@ -78,6 +78,43 @@ pub trait BreachOracleInterface {
     fn get_breach(env: Env, breach_id: BytesN<32>) -> OracleBreachRecord;
 }
 
+// ── Cross-contract interface to ShipmentRegistry ─────────────────────────────
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RegistryShipmentStatus {
+    Registered,
+    InTransit,
+    Delivered,
+    Breached,
+    Recalled,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RegistryShipmentState {
+    pub shipment_id: BytesN<32>,
+    pub manufacturer: Address,
+    pub product_hash: BytesN<32>,
+    pub temp_min_decidegrees: i32,
+    pub temp_max_decidegrees: i32,
+    pub humidity_max_decidegrees: u32,
+    pub created_at: u64,
+    pub status: RegistryShipmentStatus,
+    pub breach_count: u32,
+    pub current_custodian: Address,
+}
+
+#[contractclient(name = "ShipmentRegistryClient")]
+pub trait ShipmentRegistryInterface {
+    fn get_shipment(env: Env, shipment_id: BytesN<32>) -> RegistryShipmentState;
+}
+
+// ── TTL constants ─────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
+
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -86,6 +123,7 @@ pub enum DataKey {
     Admin,
     UsdcToken,
     BreachOracle,
+    ShipmentRegistry,
     Policy(BytesN<32>),
 }
 
@@ -149,12 +187,27 @@ impl InsuranceVault {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage()
             .persistent()
             .set(&DataKey::UsdcToken, &usdc_token);
+        env.storage().persistent().extend_ttl(&DataKey::UsdcToken, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage()
             .persistent()
             .set(&DataKey::BreachOracle, &breach_oracle);
+        env.storage().persistent().extend_ttl(&DataKey::BreachOracle, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Link the ShipmentRegistry contract so `expire_policy` can verify
+    /// delivery status permissionlessly on-chain.
+    pub fn set_shipment_registry(env: Env, shipment_registry: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ShipmentRegistry, &shipment_registry);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ShipmentRegistry, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Update the trusted BreachOracle contract address. Only admin may call this.
@@ -337,13 +390,30 @@ impl InsuranceVault {
     /// Expire a policy after successful delivery with no breach.
     ///
     /// Returns `payout_stroops + premium_stroops` to the insurer.
-    /// Only the admin (backend) may call this, after the shipment is delivered.
+    /// When `ShipmentRegistry` is configured, anyone may call this once the
+    /// shipment is `Delivered` with `breach_count == 0` (permissionless).
+    /// Otherwise falls back to admin-only.
     pub fn expire_policy(env: Env, policy_id: BytesN<32>) -> Policy {
-        Self::require_admin(&env);
-
         let mut policy = Self::get_policy_internal(&env, &policy_id);
         if policy.status != PolicyStatus::Active {
             panic!("policy is not Active");
+        }
+
+        if let Some(registry) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(&env, &registry);
+            let shipment = client.get_shipment(&policy.shipment_id);
+            if shipment.status != RegistryShipmentStatus::Delivered {
+                panic!("shipment is not Delivered");
+            }
+            if shipment.breach_count > 0 {
+                panic!("shipment has recorded breaches");
+            }
+        } else {
+            Self::require_admin(&env);
         }
 
         let usdc: Address = env
@@ -357,9 +427,9 @@ impl InsuranceVault {
         token_client.transfer(&env.current_contract_address(), &policy.insurer, &total);
 
         policy.status = PolicyStatus::Expired;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        let p_key = DataKey::Policy(policy_id.clone());
+        env.storage().persistent().set(&p_key, &policy);
+        env.storage().persistent().extend_ttl(&p_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_EXPIRED, policy_id), policy.clone());
         policy
@@ -413,6 +483,7 @@ impl InsuranceVault {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     fn get_policy_internal(env: &Env, policy_id: &BytesN<32>) -> Policy {
@@ -650,5 +721,74 @@ mod tests {
         let cancelled = client.cancel_policy(&policy_id);
         assert_eq!(cancelled.status, PolicyStatus::Cancelled);
         assert_eq!(token_client.balance(&insurer), 100_000_000i128);
+    }
+
+    #[test]
+    fn test_cross_contract_custody_and_permissionless_expire() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (vault_id, admin, usdc, oracle_id) = setup(&env);
+        let vault_client = InsuranceVaultClient::new(&env, &vault_id);
+        let token_client = TokenClient::new(&env, &usdc);
+
+        let registry_id = env.register(shipment_registry::ShipmentRegistry, ());
+        let registry_client = shipment_registry::ShipmentRegistryClient::new(&env, &registry_id);
+        registry_client.init(&admin);
+
+        let custody_id = env.register(custody_ledger::CustodyLedger, ());
+        let custody_client = custody_ledger::CustodyLedgerClient::new(&env, &custody_id);
+        custody_client.init(&admin);
+
+        // Wire cross-contract integrations
+        registry_client.set_integrations(&custody_id, &oracle_id);
+        custody_client.set_shipment_registry(&registry_id);
+        vault_client.set_shipment_registry(&registry_id);
+
+        let manufacturer = Address::generate(&env);
+        let carrier = Address::generate(&env);
+        let insurer = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+
+        let sac = StellarAssetClient::new(&env, &usdc);
+        sac.mint(&insurer, &100_000_000i128);
+        sac.mint(&manufacturer, &10_000_000i128);
+
+        let shipment_id = id(&env, 70);
+        registry_client.create_shipment(
+            &shipment_id,
+            &manufacturer,
+            &id(&env, 71),
+            &20,
+            &80,
+            &850,
+        );
+
+        let policy_id = id(&env, 72);
+        vault_client.create_policy(
+            &policy_id,
+            &shipment_id,
+            &insurer,
+            &beneficiary,
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
+        vault_client.pay_premium(&policy_id, &manufacturer);
+
+        // Custody handoff updates ShipmentRegistry custodian & status -> InTransit
+        let handoff_id = id(&env, 73);
+        custody_client.initiate_handoff(&handoff_id, &shipment_id, &manufacturer, &carrier, &id(&env, 74));
+        custody_client.accept_handoff(&handoff_id);
+
+        let state = registry_client.get_shipment(&shipment_id);
+        assert_eq!(state.current_custodian, carrier);
+        assert_eq!(state.status, shipment_registry::ShipmentStatus::InTransit);
+
+        // Carrier delivers shipment; policy expires permissionlessly
+        registry_client.deliver(&shipment_id);
+        let expired = vault_client.expire_policy(&policy_id);
+        assert_eq!(expired.status, PolicyStatus::Expired);
+        assert_eq!(token_client.balance(&insurer), 110_000_000i128);
     }
 }

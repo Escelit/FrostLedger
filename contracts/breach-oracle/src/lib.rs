@@ -29,8 +29,21 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    Symbol, Vec,
 };
+
+// ── Cross-contract interface to ShipmentRegistry ─────────────────────────────
+
+#[contractclient(name = "ShipmentRegistryClient")]
+pub trait ShipmentRegistryInterface {
+    fn record_breach(env: Env, shipment_id: BytesN<32>);
+}
+
+// ── TTL constants ─────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -38,6 +51,7 @@ use soroban_sdk::{
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    ShipmentRegistry,
     DisputeWindowSeconds,
     Breach(BytesN<32>),
     ShipmentBreaches(BytesN<32>),
@@ -121,9 +135,23 @@ impl BreachOracle {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage()
             .persistent()
             .set(&DataKey::DisputeWindowSeconds, &dispute_window_seconds);
+        env.storage().persistent().extend_ttl(&DataKey::DisputeWindowSeconds, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Link the ShipmentRegistry contract so confirmed/reported breaches
+    /// automatically update shipment state on-chain.
+    pub fn set_shipment_registry(env: Env, shipment_registry: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ShipmentRegistry, &shipment_registry);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ShipmentRegistry, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Report a confirmed breach. Only admin (backend oracle) may call this.
@@ -159,19 +187,28 @@ impl BreachOracle {
             status: BreachStatus::Reported,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Breach(breach_id.clone()), &record);
+        let b_key = DataKey::Breach(breach_id.clone());
+        env.storage().persistent().set(&b_key, &record);
+        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
+        let s_key = DataKey::ShipmentBreaches(shipment_id.clone());
         let mut list: Vec<BytesN<32>> = env
             .storage()
             .persistent()
-            .get(&DataKey::ShipmentBreaches(shipment_id.clone()))
+            .get(&s_key)
             .unwrap_or(Vec::new(&env));
         list.push_back(breach_id.clone());
-        env.storage()
+        env.storage().persistent().set(&s_key, &list);
+        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        if let Some(registry) = env
+            .storage()
             .persistent()
-            .set(&DataKey::ShipmentBreaches(shipment_id), &list);
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(&env, &registry);
+            client.record_breach(&shipment_id);
+        }
 
         env.events()
             .publish((EVT_BREACH, breach_id), record.clone());
@@ -303,6 +340,7 @@ impl BreachOracle {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     fn get_breach_internal(env: &Env, breach_id: &BytesN<32>) -> BreachRecord {

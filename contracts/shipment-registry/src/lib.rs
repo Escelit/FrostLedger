@@ -32,12 +32,19 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol,
 };
 
+// ── TTL constants ─────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
+
 // ── Storage keys ────────────────────────────────────────────────────────────
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    CustodyLedger,
+    BreachOracle,
     ShipmentCount,
     Shipment(BytesN<32>),
 }
@@ -109,7 +116,19 @@ impl ShipmentRegistry {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage().persistent().set(&DataKey::ShipmentCount, &0u64);
+        env.storage().persistent().extend_ttl(&DataKey::ShipmentCount, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Configure trusted CustodyLedger and BreachOracle contracts that may
+    /// update custodian and breach status directly via cross-contract calls.
+    pub fn set_integrations(env: Env, custody_ledger: Address, breach_oracle: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::CustodyLedger, &custody_ledger);
+        env.storage().persistent().extend_ttl(&DataKey::CustodyLedger, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage().persistent().set(&DataKey::BreachOracle, &breach_oracle);
+        env.storage().persistent().extend_ttl(&DataKey::BreachOracle, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     // ── Shipment management ──────────────────────────────────────────────────
@@ -154,9 +173,9 @@ impl ShipmentRegistry {
             current_custodian: manufacturer,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Shipment(shipment_id.clone()), &state);
+        let key = DataKey::Shipment(shipment_id.clone());
+        env.storage().persistent().set(&key, &state);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         let count: u64 = env
             .storage()
@@ -166,6 +185,7 @@ impl ShipmentRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::ShipmentCount, &(count + 1));
+        env.storage().persistent().extend_ttl(&DataKey::ShipmentCount, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         env.events()
             .publish((EVT_CREATED, shipment_id), state.clone());
@@ -173,33 +193,35 @@ impl ShipmentRegistry {
         state
     }
 
-    /// Update the current custodian. Called by CustodyLedger after a handoff.
+    /// Update the current custodian. Called by CustodyLedger after a handoff
+    /// (or by admin if CustodyLedger is not configured).
     pub fn update_custodian(
         env: Env,
         shipment_id: BytesN<32>,
         new_custodian: Address,
         new_status: ShipmentStatus,
     ) {
-        Self::require_admin(&env);
+        Self::require_integration_or_admin(&env, DataKey::CustodyLedger);
         let mut state = Self::get_shipment_internal(&env, &shipment_id);
         state.current_custodian = new_custodian;
         state.status = new_status;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Shipment(shipment_id.clone()), &state);
+        let key = DataKey::Shipment(shipment_id.clone());
+        env.storage().persistent().set(&key, &state);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_STATUS, shipment_id), state.status);
     }
 
-    /// Increment the breach counter. Called by BreachOracle.
+    /// Increment the breach counter. Called by BreachOracle
+    /// (or by admin if BreachOracle is not configured).
     pub fn record_breach(env: Env, shipment_id: BytesN<32>) {
-        Self::require_admin(&env);
+        Self::require_integration_or_admin(&env, DataKey::BreachOracle);
         let mut state = Self::get_shipment_internal(&env, &shipment_id);
         state.breach_count += 1;
         state.status = ShipmentStatus::Breached;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Shipment(shipment_id.clone()), &state);
+        let key = DataKey::Shipment(shipment_id.clone());
+        env.storage().persistent().set(&key, &state);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_STATUS, shipment_id), ShipmentStatus::Breached);
     }
@@ -210,9 +232,9 @@ impl ShipmentRegistry {
         state.current_custodian.require_auth();
         let mut updated = state;
         updated.status = ShipmentStatus::Delivered;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Shipment(shipment_id.clone()), &updated);
+        let key = DataKey::Shipment(shipment_id.clone());
+        env.storage().persistent().set(&key, &updated);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_STATUS, shipment_id), ShipmentStatus::Delivered);
     }
@@ -223,9 +245,9 @@ impl ShipmentRegistry {
         state.manufacturer.require_auth();
         let mut updated = state;
         updated.status = ShipmentStatus::Recalled;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Shipment(shipment_id.clone()), &updated);
+        let key = DataKey::Shipment(shipment_id.clone());
+        env.storage().persistent().set(&key, &updated);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_STATUS, shipment_id), ShipmentStatus::Recalled);
     }
@@ -254,6 +276,16 @@ impl ShipmentRegistry {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn require_integration_or_admin(env: &Env, key: DataKey) {
+        if let Some(contract) = env.storage().persistent().get::<DataKey, Address>(&key) {
+            contract.require_auth();
+            env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        } else {
+            Self::require_admin(env);
+        }
     }
 
     fn get_shipment_internal(env: &Env, shipment_id: &BytesN<32>) -> ShipmentState {

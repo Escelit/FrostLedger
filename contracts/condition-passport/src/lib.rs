@@ -24,8 +24,13 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec,
+    contract, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env, Symbol, Vec,
 };
+
+// ── TTL constants ─────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -85,6 +90,7 @@ impl ConditionPassport {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Commit a Merkle root for a batch of sensor readings.
@@ -113,19 +119,19 @@ impl ConditionPassport {
             panic!("period_start must precede period_end");
         }
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Batch(batch_id.clone()), &commitment);
+        let b_key = DataKey::Batch(batch_id.clone());
+        env.storage().persistent().set(&b_key, &commitment);
+        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
+        let s_key = DataKey::ShipmentBatches(shipment_id);
         let mut batches: Vec<BytesN<32>> = env
             .storage()
             .persistent()
-            .get(&DataKey::ShipmentBatches(shipment_id.clone()))
+            .get(&s_key)
             .unwrap_or(Vec::new(&env));
         batches.push_back(batch_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::ShipmentBatches(shipment_id), &batches);
+        env.storage().persistent().set(&s_key, &batches);
+        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         env.events()
             .publish((EVT_BATCH, batch_id), commitment.clone());
@@ -139,11 +145,57 @@ impl ConditionPassport {
     /// demand by the backend. Stored as tenths of a degree Celsius.
     pub fn update_mkt(env: Env, shipment_id: BytesN<32>, mkt_decidegrees: i32) {
         Self::require_admin(&env);
-        env.storage()
-            .persistent()
-            .set(&DataKey::ShipmentMkt(shipment_id.clone()), &mkt_decidegrees);
+        let key = DataKey::ShipmentMkt(shipment_id.clone());
+        env.storage().persistent().set(&key, &mkt_decidegrees);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_MKT, shipment_id), mkt_decidegrees);
+    }
+
+    /// Verify on-chain that a specific sensor reading belongs to a committed batch.
+    ///
+    /// Leaf layout matches `MerkleTree.cs`:
+    /// `sha256(timestamp_unix_ms_le || temp_decidegrees_le || humidity_decidegrees_le || device_id_utf8)`
+    pub fn verify_reading(
+        env: Env,
+        batch_id: BytesN<32>,
+        timestamp_unix_ms: i64,
+        temp_decidegrees: i32,
+        humidity_decidegrees: i32,
+        device_id: Bytes,
+        proof_hashes: Vec<BytesN<32>>,
+        proof_is_right: Vec<bool>,
+    ) -> bool {
+        if proof_hashes.len() != proof_is_right.len() {
+            panic!("proof_hashes and proof_is_right length mismatch");
+        }
+
+        let commitment = Self::get_batch(env.clone(), batch_id);
+
+        let mut leaf_buf = Bytes::new(&env);
+        leaf_buf.extend_from_slice(&timestamp_unix_ms.to_le_bytes());
+        leaf_buf.extend_from_slice(&temp_decidegrees.to_le_bytes());
+        leaf_buf.extend_from_slice(&humidity_decidegrees.to_le_bytes());
+        leaf_buf.append(&device_id);
+
+        let mut current: BytesN<32> = env.crypto().sha256(&leaf_buf).into();
+
+        for i in 0..proof_hashes.len() {
+            let sibling = proof_hashes.get(i).unwrap();
+            let is_right = proof_is_right.get(i).unwrap();
+
+            let mut pair = Bytes::new(&env);
+            if is_right {
+                pair.extend_from_slice(&current.to_array());
+                pair.extend_from_slice(&sibling.to_array());
+            } else {
+                pair.extend_from_slice(&sibling.to_array());
+                pair.extend_from_slice(&current.to_array());
+            }
+            current = env.crypto().sha256(&pair).into();
+        }
+
+        current == commitment.merkle_root
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────
@@ -177,6 +229,7 @@ impl ConditionPassport {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+        env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 }
 
@@ -271,5 +324,77 @@ mod tests {
 
         let batches = client.get_shipment_batches(&shipment_id);
         assert_eq!(batches.len(), 3);
+    }
+
+    fn leaf_hash(env: &Env, ts: i64, temp: i32, hum: i32, dev: &[u8]) -> BytesN<32> {
+        let mut buf = Bytes::new(env);
+        buf.extend_from_slice(&ts.to_le_bytes());
+        buf.extend_from_slice(&temp.to_le_bytes());
+        buf.extend_from_slice(&hum.to_le_bytes());
+        buf.extend_from_slice(dev);
+        env.crypto().sha256(&buf).into()
+    }
+
+    #[test]
+    fn test_verify_reading_valid_and_tampered() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register(ConditionPassport, ());
+        let client = ConditionPassportClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let dev = b"SENSOR-01";
+        let h0 = leaf_hash(&env, 1_700_000_000_000, 42, 550, dev);
+        let h1 = leaf_hash(&env, 1_700_000_060_000, 45, 560, dev);
+
+        let mut pair = Bytes::new(&env);
+        pair.extend_from_slice(&h0.to_array());
+        pair.extend_from_slice(&h1.to_array());
+        let root: BytesN<32> = env.crypto().sha256(&pair).into();
+
+        let batch_id = id(&env, 99);
+        client.commit_batch(&BatchCommitment {
+            batch_id: batch_id.clone(),
+            shipment_id: id(&env, 100),
+            leg_id: id(&env, 101),
+            merkle_root: root,
+            reading_count: 2,
+            min_temp_decidegrees: 42,
+            max_temp_decidegrees: 45,
+            min_humidity_decidegrees: 550,
+            max_humidity_decidegrees: 560,
+            period_start: 1_700_000_000,
+            period_end: 1_700_000_060,
+            anomaly_flagged: false,
+        });
+
+        let mut proof_hashes = Vec::new(&env);
+        proof_hashes.push_back(h1.clone());
+        let mut proof_is_right = Vec::new(&env);
+        proof_is_right.push_back(true);
+
+        let dev_bytes = Bytes::from_slice(&env, dev);
+        assert!(client.verify_reading(
+            &batch_id,
+            &1_700_000_000_000,
+            &42,
+            &550,
+            &dev_bytes,
+            &proof_hashes,
+            &proof_is_right,
+        ));
+
+        // Tampered temperature must fail verification
+        assert!(!client.verify_reading(
+            &batch_id,
+            &1_700_000_000_000,
+            &99,
+            &550,
+            &dev_bytes,
+            &proof_hashes,
+            &proof_is_right,
+        ));
     }
 }
