@@ -1,0 +1,37 @@
+{
+  "protocol": "FrostLedger",
+  "version": "0.2.0",
+  "sorobanSdkVersion": "22.0.0",
+  "contracts": [
+    {
+      "name": "shipment-registry",
+      "crate": "shipment_registry",
+      "wasm": "target/wasm32-unknown-unknown/release/shipment_registry.wasm",
+      "features": ["ttl-management", "pausable", "cross-contract-auth"]
+    },
+    {
+      "name": "custody-ledger",
+      "crate": "custody_ledger",
+      "wasm": "target/wasm32-unknown-unknown/release/custody_ledger.wasm",
+      "features": ["ttl-management", "pausable", "delegated-session-keys", "shipment-registry-sync"]
+    },
+    {
+      "name": "condition-passport",
+      "crate": "condition_passport",
+      "wasm": "target/wasm32-unknown-unknown/release/condition_passport.wasm",
+      "features": ["ttl-management", "pausable", "on-chain-merkle-verify", "session-keys", "zk-verifier-interface"]
+    },
+    {
+      "name": "breach-oracle",
+      "crate": "breach_oracle",
+      "wasm": "target/wasm32-unknown-unknown/release/breach_oracle.wasm",
+      "features": ["ttl-management", "pausable", "zk-verifier-interface", "shipment-registry-sync"]
+    },
+    {
+      "name": "insurance-vault",
+      "crate": "insurance_vault",
+      "wasm": "target/wasm32-unknown-unknown/release/insurance_vault.wasm",
+      "features": ["ttl-management", "pausable", "multi-asset-sac", "yield-adapter-interface", "bridge-adapter-interface", "permissionless-expire"]
+    }
+  ]
+}

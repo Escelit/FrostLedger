@@ -118,6 +118,29 @@ stellar contract invoke --id "$INSURANCE_VAULT_ID" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC" --usdc_token "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA" --breach_oracle "$BREACH_ORACLE_ID"
 
+echo ""
+echo "Wiring cross-contract integrations..."
+
+stellar contract invoke --id "$SHIPMENT_REGISTRY_ID" \
+  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- set_integrations --custody_ledger "$CUSTODY_LEDGER_ID" --breach_oracle "$BREACH_ORACLE_ID"
+
+stellar contract invoke --id "$CUSTODY_LEDGER_ID" \
+  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
+
+stellar contract invoke --id "$BREACH_ORACLE_ID" \
+  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
+
+stellar contract invoke --id "$INSURANCE_VAULT_ID" \
+  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
+
 # ── Write addresses to .env.contracts ────────────────────────────────────────
 
 cat > .env.contracts <<EOF
