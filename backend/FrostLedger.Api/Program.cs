@@ -1,4 +1,5 @@
 using FrostLedger.Api.Controllers;
+using FrostLedger.Api.Middleware;
 using FrostLedger.Api.Services;
 using FrostLedger.AuditService.Reports;
 using FrostLedger.Common.Crypto;
@@ -53,6 +54,11 @@ builder.Services.AddSingleton<StellarOptions>(
         .GetSection("Stellar")
         .Get<StellarOptions>() ?? new StellarOptions());
 
+builder.Services.AddSingleton<X402Options>(
+    _ => builder.Configuration
+        .GetSection("X402")
+        .Get<X402Options>() ?? new X402Options());
+
 builder.Services.AddHttpClient<SorobanStellarClient>();
 builder.Services.AddSingleton<InMemoryFrostLedgerStore>();
 builder.Services.AddSingleton<IReadingRepository>(sp => sp.GetRequiredService<InMemoryFrostLedgerStore>());
@@ -83,6 +89,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseHttpsRedirection();
+app.UseMiddleware<X402PaymentMiddleware>();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
