@@ -24,8 +24,16 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env, Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN,
+    Env, Symbol, Vec,
 };
+
+// ── Cross-contract interface to Noir / RISC Zero ZK Verifier ──────────────────
+
+#[contractclient(name = "ZkVerifierClient")]
+pub trait ZkVerifierInterface {
+    fn verify_proof(env: Env, proof: Bytes, public_inputs: Bytes) -> bool;
+}
 
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
@@ -38,6 +46,9 @@ const TTL_EXTEND_TO: u32 = 518_400;
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    ZkVerifier,
+    SessionKey(Address),                    // delegate -> expires_at (u64)
+    Paused,
     Batch(BytesN<32>),                      // batch_id → BatchCommitment
     ShipmentBatches(BytesN<32>),            // shipment_id → Vec<batch_id>
     ShipmentMkt(BytesN<32>),               // shipment_id → mkt_decidegrees (i32)
@@ -93,49 +104,80 @@ impl ConditionPassport {
         env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    pub fn set_zk_verifier(env: Env, verifier: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::ZkVerifier, &verifier);
+        env.storage().persistent().extend_ttl(&DataKey::ZkVerifier, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Grant a scoped session key to an IoT edge gateway so it can commit
+    /// batches without holding the master admin key.
+    pub fn grant_session_key(env: Env, delegate: Address, expires_at: u64) {
+        Self::require_admin(&env);
+        let key = DataKey::SessionKey(delegate);
+        env.storage().persistent().set(&key, &expires_at);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn revoke_session_key(env: Env, delegate: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().remove(&DataKey::SessionKey(delegate));
+    }
+
+    pub fn set_paused(env: Env, paused: bool) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage().persistent().extend_ttl(&DataKey::Paused, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().persistent().get(&DataKey::Paused).unwrap_or(false)
+    }
+
     /// Commit a Merkle root for a batch of sensor readings.
     ///
     /// Only the admin (backend oracle) may call this. The `batch_id` should
     /// be `sha256(shipment_id || leg_id || period_start)`.
     pub fn commit_batch(env: Env, commitment: BatchCommitment) -> BatchCommitment {
         Self::require_admin(&env);
+        Self::commit_batch_internal(&env, commitment)
+    }
 
-        let batch_id = commitment.batch_id.clone();
-        let shipment_id = commitment.shipment_id.clone();
-
-        if env
+    /// Commit a batch using an authorized IoT gateway session key.
+    pub fn commit_batch_with_session(
+        env: Env,
+        delegate: Address,
+        commitment: BatchCommitment,
+    ) -> BatchCommitment {
+        delegate.require_auth();
+        let expires_at: u64 = env
             .storage()
             .persistent()
-            .has(&DataKey::Batch(batch_id.clone()))
-        {
-            panic!("batch_id already committed");
+            .get(&DataKey::SessionKey(delegate))
+            .expect("session key expired or invalid");
+        if env.ledger().timestamp() > expires_at {
+            panic!("session key expired or invalid");
         }
+        Self::commit_batch_internal(&env, commitment)
+    }
 
-        if commitment.reading_count == 0 {
-            panic!("reading_count must be positive");
-        }
-
-        if commitment.period_start >= commitment.period_end {
-            panic!("period_start must precede period_end");
-        }
-
-        let b_key = DataKey::Batch(batch_id.clone());
-        env.storage().persistent().set(&b_key, &commitment);
-        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        let s_key = DataKey::ShipmentBatches(shipment_id);
-        let mut batches: Vec<BytesN<32>> = env
+    /// Permissionlessly commit a batch accompanied by a valid ZK proof.
+    pub fn commit_batch_with_proof(
+        env: Env,
+        commitment: BatchCommitment,
+        proof: Bytes,
+        public_inputs: Bytes,
+    ) -> BatchCommitment {
+        let verifier: Address = env
             .storage()
             .persistent()
-            .get(&s_key)
-            .unwrap_or(Vec::new(&env));
-        batches.push_back(batch_id.clone());
-        env.storage().persistent().set(&s_key, &batches);
-        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        env.events()
-            .publish((EVT_BATCH, batch_id), commitment.clone());
-        commitment
+            .get(&DataKey::ZkVerifier)
+            .expect("zk verifier not configured");
+        let zk_client = ZkVerifierClient::new(&env, &verifier);
+        if !zk_client.verify_proof(&proof, &public_inputs) {
+            panic!("invalid zk proof");
+        }
+        Self::commit_batch_internal(&env, commitment)
     }
 
     /// Update the Mean Kinetic Temperature for a shipment's full journey.
@@ -230,6 +272,53 @@ impl ConditionPassport {
             .expect("not initialised");
         admin.require_auth();
         env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
+    }
+
+    fn commit_batch_internal(env: &Env, commitment: BatchCommitment) -> BatchCommitment {
+        Self::require_not_paused(env);
+
+        let batch_id = commitment.batch_id.clone();
+        let shipment_id = commitment.shipment_id.clone();
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Batch(batch_id.clone()))
+        {
+            panic!("batch_id already committed");
+        }
+
+        if commitment.reading_count == 0 {
+            panic!("reading_count must be positive");
+        }
+
+        if commitment.period_start >= commitment.period_end {
+            panic!("period_start must precede period_end");
+        }
+
+        let b_key = DataKey::Batch(batch_id.clone());
+        env.storage().persistent().set(&b_key, &commitment);
+        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        let s_key = DataKey::ShipmentBatches(shipment_id);
+        let mut batches: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&s_key)
+            .unwrap_or(Vec::new(env));
+        batches.push_back(batch_id.clone());
+        env.storage().persistent().set(&s_key, &batches);
+        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        env.events()
+            .publish((EVT_BATCH, batch_id), commitment.clone());
+        commitment
     }
 }
 
@@ -396,5 +485,73 @@ mod tests {
             &proof_hashes,
             &proof_is_right,
         ));
+    }
+
+    #[contract]
+    pub struct MockPassportZkVerifier;
+
+    #[contractimpl]
+    impl MockPassportZkVerifier {
+        pub fn verify_proof(_env: Env, proof: Bytes, _public_inputs: Bytes) -> bool {
+            proof.len() > 0 && proof.get(0) == Some(1)
+        }
+    }
+
+    #[test]
+    fn test_session_key_and_zk_batch_commit() {
+        use soroban_sdk::testutils::Ledger;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register(ConditionPassport, ());
+        let client = ConditionPassportClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let gateway = Address::generate(&env);
+        let now = env.ledger().timestamp();
+        client.grant_session_key(&gateway, &(now + 600));
+
+        let committed = client.commit_batch_with_session(
+            &gateway,
+            &BatchCommitment {
+                batch_id: id(&env, 120),
+                shipment_id: id(&env, 121),
+                leg_id: id(&env, 122),
+                merkle_root: id(&env, 123),
+                reading_count: 10,
+                min_temp_decidegrees: 30,
+                max_temp_decidegrees: 60,
+                min_humidity_decidegrees: 400,
+                max_humidity_decidegrees: 600,
+                period_start: 1000,
+                period_end: 1300,
+                anomaly_flagged: false,
+            },
+        );
+        assert_eq!(committed.reading_count, 10);
+
+        let verifier_id = env.register(MockPassportZkVerifier, ());
+        client.set_zk_verifier(&verifier_id);
+        let zk_committed = client.commit_batch_with_proof(
+            &BatchCommitment {
+                batch_id: id(&env, 124),
+                shipment_id: id(&env, 121),
+                leg_id: id(&env, 122),
+                merkle_root: id(&env, 125),
+                reading_count: 15,
+                min_temp_decidegrees: 32,
+                max_temp_decidegrees: 65,
+                min_humidity_decidegrees: 410,
+                max_humidity_decidegrees: 610,
+                period_start: 1300,
+                period_end: 1600,
+                anomaly_flagged: false,
+            },
+            &Bytes::from_slice(&env, &[1, 9]),
+            &Bytes::from_slice(&env, &[7]),
+        );
+        assert_eq!(zk_committed.reading_count, 15);
     }
 }

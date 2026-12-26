@@ -29,8 +29,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractclient, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-    Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN,
+    Env, Symbol, Vec,
 };
 
 // ── Cross-contract interface to ShipmentRegistry ─────────────────────────────
@@ -38,6 +38,13 @@ use soroban_sdk::{
 #[contractclient(name = "ShipmentRegistryClient")]
 pub trait ShipmentRegistryInterface {
     fn record_breach(env: Env, shipment_id: BytesN<32>);
+}
+
+// ── Cross-contract interface to Noir / RISC Zero ZK Verifier ──────────────────
+
+#[contractclient(name = "ZkVerifierClient")]
+pub trait ZkVerifierInterface {
+    fn verify_proof(env: Env, proof: Bytes, public_inputs: Bytes) -> bool;
 }
 
 // ── TTL constants ─────────────────────────────────────────────────────────────
@@ -52,6 +59,8 @@ const TTL_EXTEND_TO: u32 = 518_400;
 pub enum DataKey {
     Admin,
     ShipmentRegistry,
+    ZkVerifier,
+    Paused,
     DisputeWindowSeconds,
     Breach(BytesN<32>),
     ShipmentBreaches(BytesN<32>),
@@ -154,6 +163,33 @@ impl BreachOracle {
             .extend_ttl(&DataKey::ShipmentRegistry, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    /// Configure the trusted Noir / RISC Zero ZK verifier contract.
+    pub fn set_zk_verifier(env: Env, verifier: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ZkVerifier, &verifier);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ZkVerifier, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Pause or unpause breach reporting and disputing.
+    pub fn set_paused(env: Env, paused: bool) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Paused, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
     /// Report a confirmed breach. Only admin (backend oracle) may call this.
     pub fn report_breach(
         env: Env,
@@ -166,53 +202,56 @@ impl BreachOracle {
         evidence_hash: BytesN<32>,
     ) -> BreachRecord {
         Self::require_admin(&env);
-
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::Breach(breach_id.clone()))
-        {
-            panic!("breach_id already exists");
-        }
-
-        let record = BreachRecord {
-            breach_id: breach_id.clone(),
-            shipment_id: shipment_id.clone(),
+        Self::report_breach_internal(
+            &env,
+            breach_id,
+            shipment_id,
             leg_id,
             breach_type,
             duration_seconds,
             max_deviation,
             evidence_hash,
-            reported_at: env.ledger().timestamp(),
-            status: BreachStatus::Reported,
-        };
+            BreachStatus::Reported,
+        )
+    }
 
-        let b_key = DataKey::Breach(breach_id.clone());
-        env.storage().persistent().set(&b_key, &record);
-        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        let s_key = DataKey::ShipmentBreaches(shipment_id.clone());
-        let mut list: Vec<BytesN<32>> = env
+    /// Permissionlessly report a breach backed by a ZK proof (Noir / RISC Zero).
+    ///
+    /// Because the proof is verified on-chain by the configured `ZkVerifier`,
+    /// the breach is recorded directly as `Confirmed` without trusting an admin.
+    pub fn report_breach_with_proof(
+        env: Env,
+        breach_id: BytesN<32>,
+        shipment_id: BytesN<32>,
+        leg_id: BytesN<32>,
+        breach_type: BreachType,
+        duration_seconds: u32,
+        max_deviation: i32,
+        evidence_hash: BytesN<32>,
+        proof: Bytes,
+        public_inputs: Bytes,
+    ) -> BreachRecord {
+        let verifier: Address = env
             .storage()
             .persistent()
-            .get(&s_key)
-            .unwrap_or(Vec::new(&env));
-        list.push_back(breach_id.clone());
-        env.storage().persistent().set(&s_key, &list);
-        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        if let Some(registry) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
-        {
-            let client = ShipmentRegistryClient::new(&env, &registry);
-            client.record_breach(&shipment_id);
+            .get(&DataKey::ZkVerifier)
+            .expect("zk verifier not configured");
+        let zk_client = ZkVerifierClient::new(&env, &verifier);
+        if !zk_client.verify_proof(&proof, &public_inputs) {
+            panic!("invalid zk proof");
         }
 
-        env.events()
-            .publish((EVT_BREACH, breach_id), record.clone());
-        record
+        Self::report_breach_internal(
+            &env,
+            breach_id,
+            shipment_id,
+            leg_id,
+            breach_type,
+            duration_seconds,
+            max_deviation,
+            evidence_hash,
+            BreachStatus::Confirmed,
+        )
     }
 
     /// File a dispute against a reported breach.
@@ -224,6 +263,7 @@ impl BreachOracle {
         filed_by: Address,
         counter_evidence_hash: BytesN<32>,
     ) -> Dispute {
+        Self::require_not_paused(&env);
         filed_by.require_auth();
 
         let mut record = Self::get_breach_internal(&env, &breach_id);
@@ -343,6 +383,73 @@ impl BreachOracle {
         env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
+    }
+
+    fn report_breach_internal(
+        env: &Env,
+        breach_id: BytesN<32>,
+        shipment_id: BytesN<32>,
+        leg_id: BytesN<32>,
+        breach_type: BreachType,
+        duration_seconds: u32,
+        max_deviation: i32,
+        evidence_hash: BytesN<32>,
+        status: BreachStatus,
+    ) -> BreachRecord {
+        Self::require_not_paused(env);
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Breach(breach_id.clone()))
+        {
+            panic!("breach_id already exists");
+        }
+
+        let record = BreachRecord {
+            breach_id: breach_id.clone(),
+            shipment_id: shipment_id.clone(),
+            leg_id,
+            breach_type,
+            duration_seconds,
+            max_deviation,
+            evidence_hash,
+            reported_at: env.ledger().timestamp(),
+            status,
+        };
+
+        let b_key = DataKey::Breach(breach_id.clone());
+        env.storage().persistent().set(&b_key, &record);
+        env.storage().persistent().extend_ttl(&b_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        let s_key = DataKey::ShipmentBreaches(shipment_id.clone());
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&s_key)
+            .unwrap_or(Vec::new(env));
+        list.push_back(breach_id.clone());
+        env.storage().persistent().set(&s_key, &list);
+        env.storage().persistent().extend_ttl(&s_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        if let Some(registry) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(env, &registry);
+            client.record_breach(&shipment_id);
+        }
+
+        env.events()
+            .publish((EVT_BREACH, breach_id), record.clone());
+        record
+    }
+
     fn get_breach_internal(env: &Env, breach_id: &BytesN<32>) -> BreachRecord {
         env.storage()
             .persistent()
@@ -415,5 +522,75 @@ mod tests {
         client.resolve_dispute(&id(&env, 20), &true);
         let final_record = client.get_breach(&id(&env, 10));
         assert_eq!(final_record.status, BreachStatus::Confirmed);
+    }
+
+    #[contract]
+    pub struct MockZkVerifier;
+
+    #[contractimpl]
+    impl MockZkVerifier {
+        pub fn verify_proof(_env: Env, proof: Bytes, _public_inputs: Bytes) -> bool {
+            proof.len() > 0 && proof.get(0) == Some(1)
+        }
+    }
+
+    #[test]
+    fn test_zk_proof_breach_confirmed_permissionlessly() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let verifier_id = env.register(MockZkVerifier, ());
+        let cid = env.register(BreachOracle, ());
+        let client = BreachOracleClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin, &86400u32);
+        client.set_zk_verifier(&verifier_id);
+
+        let valid_proof = Bytes::from_slice(&env, &[1, 2, 3, 4]);
+        let pub_inputs = Bytes::from_slice(&env, &[42]);
+
+        let breach = client.report_breach_with_proof(
+            &id(&env, 50),
+            &id(&env, 51),
+            &id(&env, 52),
+            &BreachType::MktExceeded,
+            &1200u32,
+            &25i32,
+            &id(&env, 53),
+            &valid_proof,
+            &pub_inputs,
+        );
+
+        assert_eq!(breach.status, BreachStatus::Confirmed);
+        assert!(client.is_breach_actionable(&id(&env, 50)));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid zk proof")]
+    fn test_zk_proof_breach_rejects_invalid_proof() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let verifier_id = env.register(MockZkVerifier, ());
+        let cid = env.register(BreachOracle, ());
+        let client = BreachOracleClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin, &86400u32);
+        client.set_zk_verifier(&verifier_id);
+
+        let bad_proof = Bytes::from_slice(&env, &[0, 2, 3]);
+        let pub_inputs = Bytes::from_slice(&env, &[42]);
+
+        client.report_breach_with_proof(
+            &id(&env, 60),
+            &id(&env, 61),
+            &id(&env, 62),
+            &BreachType::MktExceeded,
+            &1200u32,
+            &25i32,
+            &id(&env, 63),
+            &bad_proof,
+            &pub_inputs,
+        );
     }
 }

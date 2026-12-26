@@ -80,6 +80,8 @@ const TTL_EXTEND_TO: u32 = 518_400;
 pub enum DataKey {
     Admin,
     ShipmentRegistry,
+    Paused,
+    Delegate(Address, Address), // (principal, delegate) -> expires_at
     Handoff(BytesN<32>),
     ShipmentHandoffs(BytesN<32>),
     HandoffCounter,
@@ -151,6 +153,35 @@ impl CustodyLedger {
             .extend_ttl(&DataKey::ShipmentRegistry, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    pub fn set_paused(env: Env, paused: bool) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Paused, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Delegate handoff acceptance authority (e.g. to a 3PL handheld scanner
+    /// smart-account session key) until `expires_at`.
+    pub fn grant_delegate(env: Env, principal: Address, delegate: Address, expires_at: u64) {
+        principal.require_auth();
+        let key = DataKey::Delegate(principal, delegate);
+        env.storage().persistent().set(&key, &expires_at);
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn revoke_delegate(env: Env, principal: Address, delegate: Address) {
+        principal.require_auth();
+        env.storage().persistent().remove(&DataKey::Delegate(principal, delegate));
+    }
+
     /// Initiate a custody handoff.
     ///
     /// `from` must authenticate. `condition_root` is the Merkle root of all
@@ -164,6 +195,7 @@ impl CustodyLedger {
         to: Address,
         condition_root: BytesN<32>,
     ) -> Handoff {
+        Self::require_not_paused(&env);
         from.require_auth();
 
         if env
@@ -229,36 +261,30 @@ impl CustodyLedger {
 
     /// Accept a pending handoff. Must be called by the `to` party.
     pub fn accept_handoff(env: Env, handoff_id: BytesN<32>) -> Handoff {
-        let mut handoff = Self::get_handoff_internal(&env, &handoff_id);
+        Self::require_not_paused(&env);
+        let handoff = Self::get_handoff_internal(&env, &handoff_id);
         handoff.to.require_auth();
+        Self::accept_handoff_internal(&env, handoff)
+    }
 
-        if handoff.status != HandoffStatus::Pending {
-            panic!("handoff is not pending");
-        }
-
-        handoff.status = HandoffStatus::Accepted;
-        handoff.resolved_at = Some(env.ledger().timestamp());
-
-        let h_key = DataKey::Handoff(handoff_id.clone());
-        env.storage().persistent().set(&h_key, &handoff);
-        env.storage().persistent().extend_ttl(&h_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        if let Some(registry) = env
+    /// Accept a pending handoff using a delegated 3PL scanner / session key.
+    pub fn accept_handoff_as_delegate(
+        env: Env,
+        handoff_id: BytesN<32>,
+        delegate: Address,
+    ) -> Handoff {
+        Self::require_not_paused(&env);
+        delegate.require_auth();
+        let handoff = Self::get_handoff_internal(&env, &handoff_id);
+        let expires_at: u64 = env
             .storage()
             .persistent()
-            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
-        {
-            let client = ShipmentRegistryClient::new(&env, &registry);
-            client.update_custodian(
-                &handoff.shipment_id,
-                &handoff.to,
-                &RegistryShipmentStatus::InTransit,
-            );
+            .get(&DataKey::Delegate(handoff.to.clone(), delegate))
+            .expect("delegate not authorized");
+        if env.ledger().timestamp() > expires_at {
+            panic!("delegate session expired");
         }
-
-        env.events()
-            .publish((EVT_ACCEPTED, handoff_id), handoff.clone());
-        handoff
+        Self::accept_handoff_internal(&env, handoff)
     }
 
     /// Reject a pending handoff. Must be called by the `to` party.
@@ -326,6 +352,43 @@ impl CustodyLedger {
             .expect("not initialised");
         admin.require_auth();
         env.storage().persistent().extend_ttl(&DataKey::Admin, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
+    }
+
+    fn accept_handoff_internal(env: &Env, mut handoff: Handoff) -> Handoff {
+        if handoff.status != HandoffStatus::Pending {
+            panic!("handoff is not pending");
+        }
+
+        handoff.status = HandoffStatus::Accepted;
+        handoff.resolved_at = Some(env.ledger().timestamp());
+
+        let handoff_id = handoff.handoff_id.clone();
+        let h_key = DataKey::Handoff(handoff_id.clone());
+        env.storage().persistent().set(&h_key, &handoff);
+        env.storage().persistent().extend_ttl(&h_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        if let Some(registry) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::ShipmentRegistry)
+        {
+            let client = ShipmentRegistryClient::new(env, &registry);
+            client.update_custodian(
+                &handoff.shipment_id,
+                &handoff.to,
+                &RegistryShipmentStatus::InTransit,
+            );
+        }
+
+        env.events()
+            .publish((EVT_ACCEPTED, handoff_id), handoff.clone());
+        handoff
     }
 
     fn get_handoff_internal(env: &Env, handoff_id: &BytesN<32>) -> Handoff {
@@ -412,5 +475,29 @@ mod tests {
 
         let handoffs = client.get_shipment_handoffs(&shipment_id);
         assert_eq!(handoffs.len(), 2);
+    }
+
+    #[test]
+    fn test_delegated_handoff_acceptance() {
+        use soroban_sdk::testutils::Ledger;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register(CustodyLedger, ());
+        let client = CustodyLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        let scanner = Address::generate(&env);
+
+        let now = env.ledger().timestamp();
+        client.grant_delegate(&to, &scanner, &(now + 3600));
+
+        client.initiate_handoff(&id(&env, 21), &id(&env, 22), &from, &to, &id(&env, 23));
+        let accepted = client.accept_handoff_as_delegate(&id(&env, 21), &scanner);
+        assert_eq!(accepted.status, HandoffStatus::Accepted);
     }
 }

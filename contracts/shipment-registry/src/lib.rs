@@ -45,6 +45,7 @@ pub enum DataKey {
     Admin,
     CustodyLedger,
     BreachOracle,
+    Paused,
     ShipmentCount,
     Shipment(BytesN<32>),
 }
@@ -131,6 +132,16 @@ impl ShipmentRegistry {
         env.storage().persistent().extend_ttl(&DataKey::BreachOracle, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    pub fn set_paused(env: Env, paused: bool) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage().persistent().extend_ttl(&DataKey::Paused, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().persistent().get(&DataKey::Paused).unwrap_or(false)
+    }
+
     // ── Shipment management ──────────────────────────────────────────────────
 
     /// Register a new shipment.
@@ -150,6 +161,9 @@ impl ShipmentRegistry {
         temp_max_decidegrees: i32,
         humidity_max_decidegrees: u32,
     ) -> ShipmentState {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
         manufacturer.require_auth();
 
         if temp_min_decidegrees >= temp_max_decidegrees {
