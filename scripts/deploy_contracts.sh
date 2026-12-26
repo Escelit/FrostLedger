@@ -28,8 +28,9 @@ if [[ "$NETWORK" == "mainnet" ]]; then
   NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015"
 fi
 
-if [[ -z "${DEPLOYER_SECRET:-}" ]]; then
-  echo "ERROR: DEPLOYER_SECRET environment variable is required."
+SOURCE_ACCOUNT="${DEPLOYER_IDENTITY:-${DEPLOYER_SECRET:-}}"
+if [[ -z "$SOURCE_ACCOUNT" ]]; then
+  echo "ERROR: Set DEPLOYER_IDENTITY (stellar keys alias) or DEPLOYER_SECRET."
   exit 1
 fi
 
@@ -39,33 +40,32 @@ echo ""
 
 # ── Build all contracts ───────────────────────────────────────────────────────
 
-echo "Building contracts..."
-cargo build --release --target wasm32-unknown-unknown 2>&1 | tail -5
+TARGET="wasm32v1-none"
+echo "Building contracts ($TARGET)..."
+cargo build --release --target "$TARGET" 2>&1 | tail -5
 
-WASM_DIR="target/wasm32-unknown-unknown/release"
+WASM_DIR="target/$TARGET/release"
 
 # ── Helper: deploy one contract ───────────────────────────────────────────────
 
 deploy_contract() {
   local name="$1"
   local wasm_file="$2"
-  echo ""
-  echo "Deploying $name..."
+  echo "" >&2
+  echo "Deploying $name..." >&2
   local contract_id
   contract_id=$(stellar contract deploy \
     --wasm "$wasm_file" \
-    --source-account "$DEPLOYER_SECRET" \
+    --source-account "$SOURCE_ACCOUNT" \
     --network "$NETWORK" \
-    --rpc-url "$RPC_URL" \
-    --network-passphrase "$NETWORK_PASSPHRASE" \
-    2>&1 | grep -E '^C[A-Z0-9]{55}$' | head -1)
+    2>&1 | tr -d '\r' | grep -oE 'C[A-Z0-9]{55}' | tail -1 || true)
 
   if [[ -z "$contract_id" ]]; then
-    echo "ERROR: Failed to deploy $name"
+    echo "ERROR: Failed to deploy $name" >&2
     exit 1
   fi
 
-  echo "$name deployed: $contract_id"
+  echo "$name deployed: $contract_id" >&2
   echo "$contract_id"
 }
 
@@ -88,33 +88,33 @@ INSURANCE_VAULT_ID=$(deploy_contract "InsuranceVault" \
 
 # ── Initialise contracts ──────────────────────────────────────────────────────
 
-DEPLOYER_PUBLIC=$(stellar account address --source "$DEPLOYER_SECRET")
+DEPLOYER_PUBLIC=$(stellar keys public-key "$SOURCE_ACCOUNT")
 
 echo ""
-echo "Initialising contracts..."
+echo "Initialising contracts as $DEPLOYER_PUBLIC..."
 
 stellar contract invoke --id "$SHIPMENT_REGISTRY_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC"
 
 stellar contract invoke --id "$CUSTODY_LEDGER_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC"
 
 stellar contract invoke --id "$CONDITION_PASSPORT_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC"
 
 stellar contract invoke --id "$BREACH_ORACLE_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC" --dispute_window_seconds 86400
 
 stellar contract invoke --id "$INSURANCE_VAULT_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- init --admin "$DEPLOYER_PUBLIC" --usdc_token "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA" --breach_oracle "$BREACH_ORACLE_ID"
 
@@ -122,22 +122,22 @@ echo ""
 echo "Wiring cross-contract integrations..."
 
 stellar contract invoke --id "$SHIPMENT_REGISTRY_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- set_integrations --custody_ledger "$CUSTODY_LEDGER_ID" --breach_oracle "$BREACH_ORACLE_ID"
 
 stellar contract invoke --id "$CUSTODY_LEDGER_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
 
 stellar contract invoke --id "$BREACH_ORACLE_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
 
 stellar contract invoke --id "$INSURANCE_VAULT_ID" \
-  --source-account "$DEPLOYER_SECRET" --network "$NETWORK" \
+  --source-account "$SOURCE_ACCOUNT" --network "$NETWORK" \
   --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- set_shipment_registry --shipment_registry "$SHIPMENT_REGISTRY_ID"
 

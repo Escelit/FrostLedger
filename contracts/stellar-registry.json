@@ -6,30 +6,35 @@
     {
       "name": "shipment-registry",
       "crate": "shipment_registry",
+      "testnetId": "CAKJBN5XOZZCIJ6YVEWFFRIQ3Y3SCMEL5YYVAXIQJF3X7MKXPSADMPLO",
       "wasm": "target/wasm32-unknown-unknown/release/shipment_registry.wasm",
       "features": ["ttl-management", "pausable", "cross-contract-auth"]
     },
     {
       "name": "custody-ledger",
       "crate": "custody_ledger",
+      "testnetId": "CAVNSWPESRXYKYWI4JKG63LXOP2CMIM2N2KVVBUCOBPXVK4Y6LY6H4U4",
       "wasm": "target/wasm32-unknown-unknown/release/custody_ledger.wasm",
       "features": ["ttl-management", "pausable", "delegated-session-keys", "shipment-registry-sync"]
     },
     {
       "name": "condition-passport",
       "crate": "condition_passport",
+      "testnetId": "CDK4BCD4YUXL45RCCYWLHMCJNJMHNWOFGHXDQFBY7X32ANYV5XEBSQFP",
       "wasm": "target/wasm32-unknown-unknown/release/condition_passport.wasm",
       "features": ["ttl-management", "pausable", "on-chain-merkle-verify", "session-keys", "zk-verifier-interface"]
     },
     {
       "name": "breach-oracle",
       "crate": "breach_oracle",
+      "testnetId": "CCX5HHCUHFJIN7P637XME426OQVON7TA7BS27Y7WPDKBTCUBXWWSQ33N",
       "wasm": "target/wasm32-unknown-unknown/release/breach_oracle.wasm",
       "features": ["ttl-management", "pausable", "zk-verifier-interface", "shipment-registry-sync"]
     },
     {
       "name": "insurance-vault",
       "crate": "insurance_vault",
+      "testnetId": "CAUAHMJCF7G7CJ2Y2KG4AAR56ASI7NGNLRIFBR3PSGZ5ZYFYT6LAISEM",
       "wasm": "target/wasm32-unknown-unknown/release/insurance_vault.wasm",
       "features": ["ttl-management", "pausable", "multi-asset-sac", "yield-adapter-interface", "bridge-adapter-interface", "permissionless-expire"]
     }
