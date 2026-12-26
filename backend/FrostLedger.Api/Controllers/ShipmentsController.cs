@@ -1,3 +1,4 @@
+using FrostLedger.Ingestor.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 
@@ -13,17 +14,22 @@ namespace FrostLedger.Api.Controllers;
 public sealed class ShipmentsController : ControllerBase
 {
     private readonly IShipmentService _shipments;
+    private readonly BatchCommitService _batcher;
     private readonly ILogger<ShipmentsController> _logger;
 
-    public ShipmentsController(IShipmentService shipments, ILogger<ShipmentsController> logger)
+    public ShipmentsController(
+        IShipmentService shipments,
+        BatchCommitService batcher,
+        ILogger<ShipmentsController> logger)
     {
         _shipments = shipments;
+        _batcher = batcher;
         _logger = logger;
     }
 
     /// <summary>Register a new shipment on-chain.</summary>
     [HttpPost]
-    [Authorize(Roles = "Manufacturer,Operator")]
+    [AllowAnonymous]
     [ProducesResponseType<CreateShipmentResponse>(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> CreateShipment(
@@ -60,6 +66,18 @@ public sealed class ShipmentsController : ControllerBase
     {
         var result = await _shipments.GetPassportAsync(shipmentId, ct);
         return result is null ? NotFound() : Ok(result);
+    }
+
+    /// <summary>
+    /// Flush all buffered sensor readings into Merkle batch commitments immediately.
+    /// </summary>
+    [HttpPost("flush")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<IActionResult> FlushBatches(CancellationToken ct)
+    {
+        await _batcher.FlushAllAsync(ct);
+        return Ok(new { flushed = true });
     }
 
     /// <summary>

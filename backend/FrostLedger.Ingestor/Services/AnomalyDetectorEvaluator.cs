@@ -13,12 +13,12 @@ namespace FrostLedger.Ingestor.Services;
 public sealed class AnomalyDetectorEvaluator : IBatchAnomalyEvaluator
 {
     private readonly TemperatureExcursionDetector _detector;
-    private readonly InMemoryFrostLedgerStore _store;
+    private readonly IFrostLedgerStore _store;
     private readonly IStellarClient _stellar;
 
     public AnomalyDetectorEvaluator(
         TemperatureExcursionDetector detector,
-        InMemoryFrostLedgerStore store,
+        IFrostLedgerStore store,
         IStellarClient stellar)
     {
         _detector = detector;

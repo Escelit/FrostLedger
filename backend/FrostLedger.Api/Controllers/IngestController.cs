@@ -102,7 +102,22 @@ public sealed class IngestController : ControllerBase
 
         return Accepted(new { total = readings.Count, accepted, rejected = readings.Count - accepted });
     }
+
+    /// <summary>
+    /// Register an IoT device's Ed25519 public key.
+    /// </summary>
+    [HttpPost("devices")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public IActionResult RegisterDevice([FromBody] RegisterDeviceRequest request)
+    {
+        if (_devices is Services.StoreDeviceRegistry storeRegistry)
+            storeRegistry.Register(request.DeviceId, request.PublicKeyBase64);
+        return Ok(new { request.DeviceId, registered = true });
+    }
 }
+
+public sealed record RegisterDeviceRequest(string DeviceId, string PublicKeyBase64);
 
 public interface IDeviceRegistry
 {

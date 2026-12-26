@@ -20,13 +20,13 @@ public sealed class SorobanStellarClient : IStellarClient
 {
     private readonly HttpClient _http;
     private readonly StellarOptions _options;
-    private readonly InMemoryFrostLedgerStore _store;
+    private readonly IFrostLedgerStore _store;
     private readonly ILogger<SorobanStellarClient> _logger;
 
     public SorobanStellarClient(
         HttpClient http,
         StellarOptions options,
-        InMemoryFrostLedgerStore store,
+        IFrostLedgerStore store,
         ILogger<SorobanStellarClient> logger)
     {
         _http = http;

@@ -7,7 +7,7 @@ namespace FrostLedger.Ingestor.Services;
 /// Thread-safe in-memory store for raw sensor readings, committed Merkle batches,
 /// shipment configurations, custody legs, and breach records.
 /// </summary>
-public sealed class InMemoryFrostLedgerStore : IReadingRepository
+public sealed class InMemoryFrostLedgerStore : IFrostLedgerStore
 {
     private readonly ConcurrentDictionary<string, List<SensorReading>> _batchReadings = new();
     private readonly ConcurrentDictionary<string, List<SensorReading>> _shipmentReadings = new();
@@ -16,6 +16,7 @@ public sealed class InMemoryFrostLedgerStore : IReadingRepository
     private readonly ConcurrentDictionary<string, CommittedBatchRecord> _batchesById = new();
     private readonly ConcurrentDictionary<string, List<CustodyLegRecord>> _custodyLegs = new();
     private readonly ConcurrentDictionary<string, List<BreachEvent>> _breaches = new();
+    private readonly ConcurrentDictionary<string, string> _deviceKeys = new();
 
     public Task SaveReadingsAsync(
         string batchId,
@@ -155,6 +156,17 @@ public sealed class InMemoryFrostLedgerStore : IReadingRepository
         {
             return list.ToList();
         }
+    }
+
+    public void RegisterDevice(string deviceId, string publicKeyBase64)
+    {
+        _deviceKeys[deviceId] = publicKeyBase64;
+    }
+
+    public Task<string?> GetDevicePublicKeyAsync(string deviceId, CancellationToken ct)
+    {
+        _deviceKeys.TryGetValue(deviceId, out var key);
+        return Task.FromResult(key);
     }
 }
 

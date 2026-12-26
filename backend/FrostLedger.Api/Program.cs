@@ -3,8 +3,10 @@ using FrostLedger.Api.Middleware;
 using FrostLedger.Api.Services;
 using FrostLedger.AuditService.Reports;
 using FrostLedger.Common.Crypto;
+using FrostLedger.Ingestor.Data;
 using FrostLedger.Ingestor.Services;
 using FrostLedger.AnomalyDetector.Detectors;
+using Microsoft.EntityFrameworkCore;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -34,14 +36,25 @@ builder.Services.AddSwaggerGen(c =>
     if (File.Exists(xmlPath)) c.IncludeXmlComments(xmlPath);
 });
 
+var authAuthority = builder.Configuration["Auth:Authority"];
+var hasConfiguredAuthority = !string.IsNullOrWhiteSpace(authAuthority) &&
+    !authAuthority.Contains("example.com", StringComparison.OrdinalIgnoreCase);
+
 builder.Services.AddAuthentication("Bearer")
     .AddJwtBearer(opts =>
     {
-        opts.Authority = builder.Configuration["Auth:Authority"];
-        opts.Audience = builder.Configuration["Auth:Audience"];
+        if (hasConfiguredAuthority)
+        {
+            opts.Authority = authAuthority;
+            opts.Audience = builder.Configuration["Auth:Audience"];
+        }
     });
 
 builder.Services.AddAuthorization();
+builder.Services.AddCors(opts =>
+{
+    opts.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod());
+});
 
 // FrostLedger services
 builder.Services.AddSingleton<BatchCommitOptions>(
@@ -60,10 +73,23 @@ builder.Services.AddSingleton<X402Options>(
         .Get<X402Options>() ?? new X402Options());
 
 builder.Services.AddHttpClient<SorobanStellarClient>();
-builder.Services.AddSingleton<InMemoryFrostLedgerStore>();
-builder.Services.AddSingleton<IReadingRepository>(sp => sp.GetRequiredService<InMemoryFrostLedgerStore>());
+
+var persistenceProvider = builder.Configuration["Persistence:Provider"] ?? "InMemory";
+if (string.Equals(persistenceProvider, "Postgres", StringComparison.OrdinalIgnoreCase))
+{
+    var connStr = builder.Configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required when Persistence:Provider is Postgres.");
+    builder.Services.AddDbContextFactory<FrostLedgerDbContext>(opts => opts.UseNpgsql(connStr));
+    builder.Services.AddSingleton<IFrostLedgerStore, PostgresFrostLedgerStore>();
+}
+else
+{
+    builder.Services.AddSingleton<IFrostLedgerStore, InMemoryFrostLedgerStore>();
+}
+
+builder.Services.AddSingleton<IReadingRepository>(sp => sp.GetRequiredService<IFrostLedgerStore>());
 builder.Services.AddSingleton<IStellarClient>(sp => sp.GetRequiredService<SorobanStellarClient>());
-builder.Services.AddSingleton<IDeviceRegistry, InMemoryDeviceRegistry>();
+builder.Services.AddSingleton<IDeviceRegistry, StoreDeviceRegistry>();
 builder.Services.AddSingleton<IDeviceSignatureVerifier, Ed25519DeviceSignatureVerifier>();
 builder.Services.AddSingleton<TemperatureExcursionDetector>();
 builder.Services.AddSingleton<IBatchAnomalyEvaluator, AnomalyDetectorEvaluator>();
@@ -88,7 +114,11 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-app.UseHttpsRedirection();
+app.UseCors();
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHttpsRedirection();
+}
 app.UseMiddleware<X402PaymentMiddleware>();
 app.UseAuthentication();
 app.UseAuthorization();

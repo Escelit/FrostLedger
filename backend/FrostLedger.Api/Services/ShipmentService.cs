@@ -15,12 +15,12 @@ namespace FrostLedger.Api.Services;
 /// </summary>
 public sealed class ShipmentService : IShipmentService
 {
-    private readonly InMemoryFrostLedgerStore _store;
+    private readonly IFrostLedgerStore _store;
     private readonly SorobanStellarClient _stellar;
     private readonly AuditReportGenerator _reportGenerator;
 
     public ShipmentService(
-        InMemoryFrostLedgerStore store,
+        IFrostLedgerStore store,
         SorobanStellarClient stellar,
         AuditReportGenerator reportGenerator)
     {
