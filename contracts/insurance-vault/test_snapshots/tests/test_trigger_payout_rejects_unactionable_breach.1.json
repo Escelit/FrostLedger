@@ -805,6 +805,14 @@
                   "map": [
                     {
                       "key": {
+                        "symbol": "asset"
+                      },
+                      "val": {
+                        "address": "CBUSYNQKASUYFWYC3M2GUEDMX4AIVWPALDBYJPNK6554BREHTGZ2IUNF"
+                      }
+                    },
+                    {
+                      "key": {
                         "symbol": "beneficiary"
                       },
                       "val": {
@@ -818,6 +826,18 @@
                       "val": {
                         "u64": 0
                       }
+                    },
+                    {
+                      "key": {
+                        "symbol": "destination_address"
+                      },
+                      "val": "void"
+                    },
+                    {
+                      "key": {
+                        "symbol": "destination_chain"
+                      },
+                      "val": "void"
                     },
                     {
                       "key": {
@@ -903,7 +923,7 @@
             },
             "ext": "v0"
           },
-          4095
+          518400
         ]
       ],
       [

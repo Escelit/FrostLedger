@@ -32,8 +32,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractclient, contractimpl, contracttype, symbol_short, token, Address, BytesN,
-    Env, Symbol,
+    contract, contractclient, contractimpl, contracttype, symbol_short, token, Address, Bytes,
+    BytesN, Env, Symbol,
 };
 
 // ── Cross-contract interface to BreachOracle ──────────────────────────────────
@@ -110,6 +110,28 @@ pub trait ShipmentRegistryInterface {
     fn get_shipment(env: Env, shipment_id: BytesN<32>) -> RegistryShipmentState;
 }
 
+// ── Cross-contract interface to Yield Adapter (Blend v2.1 / YLDS / Treasury) ─
+
+#[contractclient(name = "YieldAdapterClient")]
+pub trait YieldAdapterInterface {
+    fn deposit(env: Env, from: Address, asset: Address, amount: i128);
+    fn withdraw(env: Env, asset: Address, amount: i128, to: Address) -> i128;
+}
+
+// ── Cross-contract interface to Cross-Chain Bridge (CCTP / Axelar / LayerZero)
+
+#[contractclient(name = "BridgeAdapterClient")]
+pub trait BridgeAdapterInterface {
+    fn bridge_transfer(
+        env: Env,
+        from: Address,
+        asset: Address,
+        amount: i128,
+        destination_chain: Symbol,
+        destination_address: Bytes,
+    );
+}
+
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
 const TTL_THRESHOLD: u32 = 100_000;
@@ -124,6 +146,9 @@ pub enum DataKey {
     UsdcToken,
     BreachOracle,
     ShipmentRegistry,
+    YieldAdapter,
+    BridgeAdapter,
+    Paused,
     Policy(BytesN<32>),
 }
 
@@ -146,6 +171,21 @@ pub enum PolicyStatus {
 
 #[contracttype]
 #[derive(Clone, Debug)]
+pub struct CreatePolicyParams {
+    pub policy_id: BytesN<32>,
+    pub shipment_id: BytesN<32>,
+    pub insurer: Address,
+    pub beneficiary: Address,
+    pub asset: Address,
+    pub premium_stroops: i128,
+    pub payout_stroops: i128,
+    pub min_breach_duration_seconds: u32,
+    pub destination_chain: Option<Symbol>,
+    pub destination_address: Option<Bytes>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
 pub struct Policy {
     pub policy_id: BytesN<32>,
     pub shipment_id: BytesN<32>,
@@ -153,9 +193,11 @@ pub struct Policy {
     pub insurer: Address,
     /// Party that receives the payout on a confirmed breach.
     pub beneficiary: Address,
-    /// Premium amount in USDC stroops (1 USDC = 10_000_000 stroops).
+    /// SAC token address (USDC, EURC, PYUSD, USDT0, YLDS, etc.).
+    pub asset: Address,
+    /// Premium amount in asset stroops (1 USDC = 10_000_000 stroops).
     pub premium_stroops: i128,
-    /// Payout amount in USDC stroops.
+    /// Payout amount in asset stroops.
     pub payout_stroops: i128,
     /// Only breaches lasting at least this many seconds trigger a payout.
     pub min_breach_duration_seconds: u32,
@@ -164,6 +206,9 @@ pub struct Policy {
     pub paid_out_at: Option<u64>,
     /// The BreachOracle breach_id that triggered the payout (if any).
     pub triggering_breach_id: Option<BytesN<32>>,
+    /// Optional cross-chain payout target (e.g. CCTP / Axelar / LayerZero).
+    pub destination_chain: Option<Symbol>,
+    pub destination_address: Option<Bytes>,
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────
@@ -219,10 +264,44 @@ impl InsuranceVault {
         env.events().publish((EVT_ORACLE,), breach_oracle);
     }
 
-    /// Create a policy and fund the vault.
-    ///
-    /// The insurer transfers `payout_stroops` of USDC to this contract.
-    /// The policy is now `Created` and waiting for the shipper to pay the premium.
+    /// Configure a Blend v2.1 / tokenized treasury yield adapter for idle collateral.
+    pub fn set_yield_adapter(env: Env, adapter: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::YieldAdapter, &adapter);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::YieldAdapter, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Configure a cross-chain bridge adapter (Circle CCTP / Axelar / LayerZero).
+    pub fn set_bridge_adapter(env: Env, bridge: Address) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BridgeAdapter, &bridge);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::BridgeAdapter, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn set_paused(env: Env, paused: bool) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Paused, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Create a policy funded in the default USDC token.
     pub fn create_policy(
         env: Env,
         policy_id: BytesN<32>,
@@ -233,48 +312,96 @@ impl InsuranceVault {
         payout_stroops: i128,
         min_breach_duration_seconds: u32,
     ) -> Policy {
-        insurer.require_auth();
-
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::Policy(policy_id.clone()))
-        {
-            panic!("policy_id already exists");
-        }
-
-        if payout_stroops <= 0 || premium_stroops <= 0 {
-            panic!("amounts must be positive");
-        }
-
-        // Pull payout amount from insurer into this contract
         let usdc: Address = env
             .storage()
             .persistent()
             .get(&DataKey::UsdcToken)
             .expect("not initialised");
-        let token_client = token::Client::new(&env, &usdc);
-        token_client.transfer(&insurer, &env.current_contract_address(), &payout_stroops);
+
+        Self::create_policy_with_asset(
+            env,
+            CreatePolicyParams {
+                policy_id,
+                shipment_id,
+                insurer,
+                beneficiary,
+                asset: usdc,
+                premium_stroops,
+                payout_stroops,
+                min_breach_duration_seconds,
+                destination_chain: None,
+                destination_address: None,
+            },
+        )
+    }
+
+    /// Create a multi-currency policy (USDC, EURC, PYUSD, USDT0, YLDS, etc.)
+    /// with optional cross-chain payout routing.
+    pub fn create_policy_with_asset(env: Env, params: CreatePolicyParams) -> Policy {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
+        params.insurer.require_auth();
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Policy(params.policy_id.clone()))
+        {
+            panic!("policy_id already exists");
+        }
+
+        if params.payout_stroops <= 0 || params.premium_stroops <= 0 {
+            panic!("amounts must be positive");
+        }
+
+        let token_client = token::Client::new(&env, &params.asset);
+        token_client.transfer(
+            &params.insurer,
+            &env.current_contract_address(),
+            &params.payout_stroops,
+        );
+
+        if let Some(adapter) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::YieldAdapter)
+        {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &adapter,
+                &params.payout_stroops,
+            );
+            let yield_client = YieldAdapterClient::new(&env, &adapter);
+            yield_client.deposit(
+                &env.current_contract_address(),
+                &params.asset,
+                &params.payout_stroops,
+            );
+        }
 
         let policy = Policy {
-            policy_id: policy_id.clone(),
-            shipment_id,
-            insurer,
-            beneficiary,
-            premium_stroops,
-            payout_stroops,
-            min_breach_duration_seconds,
+            policy_id: params.policy_id.clone(),
+            shipment_id: params.shipment_id,
+            insurer: params.insurer,
+            beneficiary: params.beneficiary,
+            asset: params.asset,
+            premium_stroops: params.premium_stroops,
+            payout_stroops: params.payout_stroops,
+            min_breach_duration_seconds: params.min_breach_duration_seconds,
             status: PolicyStatus::Created,
             created_at: env.ledger().timestamp(),
             paid_out_at: None,
             triggering_breach_id: None,
+            destination_chain: params.destination_chain,
+            destination_address: params.destination_address,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        let p_key = DataKey::Policy(params.policy_id.clone());
+        env.storage().persistent().set(&p_key, &policy);
+        env.storage().persistent().extend_ttl(&p_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
-            .publish((EVT_CREATED, policy_id), policy.clone());
+            .publish((EVT_CREATED, params.policy_id), policy.clone());
         policy
     }
 
@@ -290,12 +417,7 @@ impl InsuranceVault {
             panic!("policy is not in Created status");
         }
 
-        let usdc: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .expect("not initialised");
-        let token_client = token::Client::new(&env, &usdc);
+        let token_client = token::Client::new(&env, &policy.asset);
         token_client.transfer(
             &payer,
             &env.current_contract_address(),
@@ -303,9 +425,9 @@ impl InsuranceVault {
         );
 
         policy.status = PolicyStatus::Active;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        let p_key = DataKey::Policy(policy_id.clone());
+        env.storage().persistent().set(&p_key, &policy);
+        env.storage().persistent().extend_ttl(&p_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_ACTIVE, policy_id), policy.clone());
         policy
@@ -354,34 +476,61 @@ impl InsuranceVault {
             panic!("breach duration below policy threshold");
         }
 
-        let usdc: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .expect("not initialised");
-        let token_client = token::Client::new(&env, &usdc);
+        let token_client = token::Client::new(&env, &policy.asset);
 
-        // Pay out to beneficiary
-        token_client.transfer(
-            &env.current_contract_address(),
-            &policy.beneficiary,
-            &policy.payout_stroops,
+        // Withdraw principal + yield from Blend/treasury adapter if configured
+        let yield_earned = Self::withdraw_from_yield_if_configured(
+            &env,
+            &policy.asset,
+            policy.payout_stroops,
         );
 
-        // Return premium to insurer
+        // Pay out to beneficiary (cross-chain via CCTP/Axelar/LayerZero or local SAC)
+        if let (Some(dest_chain), Some(dest_addr)) = (
+            policy.destination_chain.clone(),
+            policy.destination_address.clone(),
+        ) {
+            let bridge: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::BridgeAdapter)
+                .expect("bridge adapter not configured");
+            token_client.transfer(
+                &env.current_contract_address(),
+                &bridge,
+                &policy.payout_stroops,
+            );
+            let bridge_client = BridgeAdapterClient::new(&env, &bridge);
+            bridge_client.bridge_transfer(
+                &env.current_contract_address(),
+                &policy.asset,
+                &policy.payout_stroops,
+                &dest_chain,
+                &dest_addr,
+            );
+        } else {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &policy.beneficiary,
+                &policy.payout_stroops,
+            );
+        }
+
+        // Return premium + any accrued yield to insurer
+        let insurer_amount = policy.premium_stroops + yield_earned;
         token_client.transfer(
             &env.current_contract_address(),
             &policy.insurer,
-            &policy.premium_stroops,
+            &insurer_amount,
         );
 
         policy.status = PolicyStatus::PaidOut;
         policy.paid_out_at = Some(env.ledger().timestamp());
         policy.triggering_breach_id = Some(breach_id.clone());
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        let p_key = DataKey::Policy(policy_id.clone());
+        env.storage().persistent().set(&p_key, &policy);
+        env.storage().persistent().extend_ttl(&p_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_PAYOUT, policy_id), breach_id);
         policy
@@ -389,7 +538,7 @@ impl InsuranceVault {
 
     /// Expire a policy after successful delivery with no breach.
     ///
-    /// Returns `payout_stroops + premium_stroops` to the insurer.
+    /// Returns `payout_stroops + premium_stroops + yield` to the insurer.
     /// When `ShipmentRegistry` is configured, anyone may call this once the
     /// shipment is `Delivered` with `breach_count == 0` (permissionless).
     /// Otherwise falls back to admin-only.
@@ -416,14 +565,14 @@ impl InsuranceVault {
             Self::require_admin(&env);
         }
 
-        let usdc: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .expect("not initialised");
-        let token_client = token::Client::new(&env, &usdc);
+        let yield_earned = Self::withdraw_from_yield_if_configured(
+            &env,
+            &policy.asset,
+            policy.payout_stroops,
+        );
 
-        let total = policy.payout_stroops + policy.premium_stroops;
+        let token_client = token::Client::new(&env, &policy.asset);
+        let total = policy.payout_stroops + policy.premium_stroops + yield_earned;
         token_client.transfer(&env.current_contract_address(), &policy.insurer, &total);
 
         policy.status = PolicyStatus::Expired;
@@ -438,7 +587,7 @@ impl InsuranceVault {
     /// Cancel an unfunded/unactivated policy before premium payment.
     ///
     /// Only the insurer may cancel, and only while in `Created` status.
-    /// Returns `payout_stroops` to the insurer.
+    /// Returns `payout_stroops + yield` to the insurer.
     pub fn cancel_policy(env: Env, policy_id: BytesN<32>) -> Policy {
         let mut policy = Self::get_policy_internal(&env, &policy_id);
         policy.insurer.require_auth();
@@ -447,22 +596,24 @@ impl InsuranceVault {
             panic!("policy is not in Created status");
         }
 
-        let usdc: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .expect("not initialised");
-        let token_client = token::Client::new(&env, &usdc);
+        let yield_earned = Self::withdraw_from_yield_if_configured(
+            &env,
+            &policy.asset,
+            policy.payout_stroops,
+        );
+
+        let token_client = token::Client::new(&env, &policy.asset);
+        let refund = policy.payout_stroops + yield_earned;
         token_client.transfer(
             &env.current_contract_address(),
             &policy.insurer,
-            &policy.payout_stroops,
+            &refund,
         );
 
         policy.status = PolicyStatus::Cancelled;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Policy(policy_id.clone()), &policy);
+        let p_key = DataKey::Policy(policy_id.clone());
+        env.storage().persistent().set(&p_key, &policy);
+        env.storage().persistent().extend_ttl(&p_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.events()
             .publish((EVT_CANCEL, policy_id), policy.clone());
         policy
@@ -491,6 +642,24 @@ impl InsuranceVault {
             .persistent()
             .get(&DataKey::Policy(policy_id.clone()))
             .expect("policy not found")
+    }
+
+    fn withdraw_from_yield_if_configured(env: &Env, asset: &Address, principal: i128) -> i128 {
+        if let Some(adapter) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::YieldAdapter)
+        {
+            let yield_client = YieldAdapterClient::new(env, &adapter);
+            let returned = yield_client.withdraw(asset, &principal, &env.current_contract_address());
+            if returned > principal {
+                returned - principal
+            } else {
+                0
+            }
+        } else {
+            0
+        }
     }
 }
 
@@ -790,5 +959,191 @@ mod tests {
         let expired = vault_client.expire_policy(&policy_id);
         assert_eq!(expired.status, PolicyStatus::Expired);
         assert_eq!(token_client.balance(&insurer), 110_000_000i128);
+    }
+
+    #[contract]
+    pub struct MockYieldAdapter;
+
+    #[contractimpl]
+    impl MockYieldAdapter {
+        pub fn deposit(_env: Env, _from: Address, _asset: Address, _amount: i128) {}
+
+        pub fn withdraw(env: Env, asset: Address, amount: i128, to: Address) -> i128 {
+            // Simulate 5% yield earned while shipment was in transit
+            let total = amount + (amount / 20);
+            let token_client = token::Client::new(&env, &asset);
+            token_client.transfer(&env.current_contract_address(), &to, &total);
+            total
+        }
+    }
+
+    #[contract]
+    pub struct MockBridgeAdapter;
+
+    #[contractimpl]
+    impl MockBridgeAdapter {
+        pub fn bridge_transfer(
+            _env: Env,
+            _from: Address,
+            _asset: Address,
+            _amount: i128,
+            _destination_chain: Symbol,
+            _destination_address: Bytes,
+        ) {
+        }
+    }
+
+    #[test]
+    fn test_multi_currency_policy_eurc() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (vault_id, _admin, _usdc, _oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &vault_id);
+
+        let eurc_admin = Address::generate(&env);
+        let eurc = env.register_stellar_asset_contract_v2(eurc_admin).address();
+        let eurc_sac = StellarAssetClient::new(&env, &eurc);
+        let eurc_token = TokenClient::new(&env, &eurc);
+
+        let insurer = Address::generate(&env);
+        let shipper = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        eurc_sac.mint(&insurer, &200_000_000i128);
+        eurc_sac.mint(&shipper, &20_000_000i128);
+
+        let policy_id = id(&env, 80);
+        let policy = client.create_policy_with_asset(&CreatePolicyParams {
+            policy_id: policy_id.clone(),
+            shipment_id: id(&env, 81),
+            insurer: insurer.clone(),
+            beneficiary,
+            asset: eurc.clone(),
+            premium_stroops: 20_000_000i128,
+            payout_stroops: 200_000_000i128,
+            min_breach_duration_seconds: 1800,
+            destination_chain: None,
+            destination_address: None,
+        });
+
+        assert_eq!(policy.asset, eurc);
+        let active = client.pay_premium(&policy_id, &shipper);
+        assert_eq!(active.status, PolicyStatus::Active);
+        assert_eq!(eurc_token.balance(&vault_id), 220_000_000i128);
+    }
+
+    #[test]
+    fn test_yield_bearing_vault_credits_yield_to_insurer() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (vault_id, admin, usdc, _oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &vault_id);
+        let token_client = TokenClient::new(&env, &usdc);
+        let sac = StellarAssetClient::new(&env, &usdc);
+
+        let yield_id = env.register(MockYieldAdapter, ());
+        // Seed yield adapter with 5% yield reserve
+        sac.mint(&yield_id, &5_000_000i128);
+        client.set_yield_adapter(&yield_id);
+
+        let insurer = Address::generate(&env);
+        let shipper = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        sac.mint(&insurer, &100_000_000i128);
+        sac.mint(&shipper, &10_000_000i128);
+
+        let policy_id = id(&env, 82);
+        client.create_policy(
+            &policy_id,
+            &id(&env, 83),
+            &insurer,
+            &beneficiary,
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
+        client.pay_premium(&policy_id, &shipper);
+
+        // Expire policy as admin -> insurer gets 100M + 10M premium + 5M yield = 115M
+        let _ = admin;
+        let expired = client.expire_policy(&policy_id);
+        assert_eq!(expired.status, PolicyStatus::Expired);
+        assert_eq!(token_client.balance(&insurer), 115_000_000i128);
+    }
+
+    #[test]
+    fn test_cross_chain_bridge_payout() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (vault_id, _admin, usdc, oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &vault_id);
+        let oracle_client = breach_oracle::BreachOracleClient::new(&env, &oracle_id);
+        let token_client = TokenClient::new(&env, &usdc);
+        let sac = StellarAssetClient::new(&env, &usdc);
+
+        let bridge_id = env.register(MockBridgeAdapter, ());
+        client.set_bridge_adapter(&bridge_id);
+
+        let insurer = Address::generate(&env);
+        let shipper = Address::generate(&env);
+        let beneficiary = Address::generate(&env);
+        sac.mint(&insurer, &100_000_000i128);
+        sac.mint(&shipper, &10_000_000i128);
+
+        let policy_id = id(&env, 84);
+        let shipment_id = id(&env, 85);
+        client.create_policy_with_asset(&CreatePolicyParams {
+            policy_id: policy_id.clone(),
+            shipment_id: shipment_id.clone(),
+            insurer: insurer.clone(),
+            beneficiary: beneficiary.clone(),
+            asset: usdc,
+            premium_stroops: 10_000_000i128,
+            payout_stroops: 100_000_000i128,
+            min_breach_duration_seconds: 1800,
+            destination_chain: Some(symbol_short!("BASE")),
+            destination_address: Some(Bytes::from_slice(&env, &[0xAB; 20])),
+        });
+        client.pay_premium(&policy_id, &shipper);
+
+        let breach_id = id(&env, 86);
+        oracle_client.report_breach(
+            &breach_id,
+            &shipment_id,
+            &id(&env, 87),
+            &breach_oracle::BreachType::TemperatureExcursion,
+            &3600u32,
+            &40i32,
+            &id(&env, 88),
+        );
+        env.ledger().with_mut(|l| l.timestamp += 86401);
+
+        let paid = client.trigger_payout(&policy_id, &breach_id);
+        assert_eq!(paid.status, PolicyStatus::PaidOut);
+        assert_eq!(token_client.balance(&bridge_id), 100_000_000i128);
+        assert_eq!(token_client.balance(&beneficiary), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_paused_vault_blocks_creation() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (vault_id, _admin, _usdc, _oracle_id) = setup(&env);
+        let client = InsuranceVaultClient::new(&env, &vault_id);
+        client.set_paused(&true);
+
+        client.create_policy(
+            &id(&env, 89),
+            &id(&env, 90),
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &10_000_000i128,
+            &100_000_000i128,
+            &1800u32,
+        );
     }
 }
