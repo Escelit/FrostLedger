@@ -1,3 +1,5 @@
+using FrostLedger.Api.Controllers;
+using FrostLedger.Api.Services;
 using FrostLedger.AuditService.Reports;
 using FrostLedger.Common.Crypto;
 using FrostLedger.Ingestor.Services;
@@ -46,10 +48,22 @@ builder.Services.AddSingleton<BatchCommitOptions>(
         .GetSection("BatchCommit")
         .Get<BatchCommitOptions>() ?? new BatchCommitOptions());
 
+builder.Services.AddSingleton<StellarOptions>(
+    _ => builder.Configuration
+        .GetSection("Stellar")
+        .Get<StellarOptions>() ?? new StellarOptions());
+
+builder.Services.AddHttpClient<SorobanStellarClient>();
+builder.Services.AddSingleton<InMemoryFrostLedgerStore>();
+builder.Services.AddSingleton<IReadingRepository>(sp => sp.GetRequiredService<InMemoryFrostLedgerStore>());
+builder.Services.AddSingleton<IStellarClient>(sp => sp.GetRequiredService<SorobanStellarClient>());
+builder.Services.AddSingleton<IDeviceRegistry, InMemoryDeviceRegistry>();
 builder.Services.AddSingleton<IDeviceSignatureVerifier, Ed25519DeviceSignatureVerifier>();
-builder.Services.AddSingleton<BatchCommitService>();
 builder.Services.AddSingleton<TemperatureExcursionDetector>();
+builder.Services.AddSingleton<IBatchAnomalyEvaluator, AnomalyDetectorEvaluator>();
+builder.Services.AddSingleton<BatchCommitService>();
 builder.Services.AddSingleton<AuditReportGenerator>();
+builder.Services.AddSingleton<IShipmentService, ShipmentService>();
 
 // Background service: flushes the batch buffer on a timer
 builder.Services.AddHostedService<BatchFlushWorker>();

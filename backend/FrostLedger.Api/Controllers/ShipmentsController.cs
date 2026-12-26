@@ -63,6 +63,19 @@ public sealed class ShipmentsController : ControllerBase
     }
 
     /// <summary>
+    /// Get all recorded breaches for a shipment.
+    /// </summary>
+    [HttpGet("{shipmentId}/breaches")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public IActionResult GetBreaches(string shipmentId)
+    {
+        if (_shipments is Services.ShipmentService concrete)
+            return Ok(concrete.GetBreaches(shipmentId));
+        return Ok(Array.Empty<object>());
+    }
+
+    /// <summary>
     /// Verify that a specific reading is included in the committed Merkle tree.
     /// Returns true if the reading is genuine and committed on-chain.
     /// </summary>
@@ -94,8 +107,8 @@ public sealed class ShipmentsController : ControllerBase
         if (result is null) return NotFound();
 
         return format.ToLowerInvariant() == "pdf"
-            ? File(result.Bytes, "application/pdf", $"audit-{shipmentId}.pdf")
-            : Ok(result.Json);
+            ? File(result.Value.Bytes, "application/pdf", $"audit-{shipmentId}.pdf")
+            : Ok(result.Value.Json);
     }
 }
 
