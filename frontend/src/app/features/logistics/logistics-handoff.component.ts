@@ -8,6 +8,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { ApiService, ShipmentDetail } from '../../core/services/api.service';
+import { SorobanTxService } from '../../core/services/soroban-tx.service';
 import { WalletService } from '../../core/services/wallet.service';
 
 @Component({
@@ -46,7 +47,12 @@ import { WalletService } from '../../core/services/wallet.service';
                 Lookup Shipment
               </button>
               <button mat-stroked-button type="button" (click)="connectWallet()">
-                {{ wallet.isConnected() ? wallet.shortAddress() : 'Connect Freighter' }}
+                {{ wallet.isConnected() ? wallet.shortAddress() : 'Connect Wallet' }}
+              </button>
+              <button mat-stroked-button color="accent" type="button"
+                      [disabled]="!wallet.isConnected() || form.invalid || loading()"
+                      (click)="acceptHandoffOnChain()">
+                Sign Handoff (Soroban)
               </button>
             </div>
           </form>
@@ -72,6 +78,7 @@ import { WalletService } from '../../core/services/wallet.service';
 export class LogisticsHandoffComponent {
   private readonly fb = inject(FormBuilder);
   private readonly api = inject(ApiService);
+  private readonly soroban = inject(SorobanTxService);
   private readonly snack = inject(MatSnackBar);
   readonly wallet = inject(WalletService);
 
@@ -103,5 +110,21 @@ export class LogisticsHandoffComponent {
         this.snack.open('Shipment not found', 'Close', { duration: 3000 });
       },
     });
+  }
+
+  async acceptHandoffOnChain(): Promise<void> {
+    if (this.form.invalid) return;
+    this.loading.set(true);
+    try {
+      const raw = new TextEncoder().encode(this.form.getRawValue().shipmentId);
+      const padded = new Uint8Array(32);
+      padded.set(raw.slice(0, 32));
+      const res = await this.soroban.acceptHandoffOnChain(padded);
+      this.snack.open(`Handoff signed on Soroban: ${res.hash}`, 'Close', { duration: 5000 });
+    } catch (err: unknown) {
+      this.snack.open(err instanceof Error ? err.message : 'Handoff failed', 'Close', { duration: 4000 });
+    } finally {
+      this.loading.set(false);
+    }
   }
 }

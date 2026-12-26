@@ -29,6 +29,11 @@ export const routes: Routes = [
       import('./features/regulator/regulator.routes').then(m => m.REGULATOR_ROUTES),
   },
   {
+    path: 'insurer',
+    loadChildren: () =>
+      import('./features/insurer/insurer.routes').then(m => m.INSURER_ROUTES),
+  },
+  {
     path: '**',
     redirectTo: 'manufacturer',
   },
