@@ -5,13 +5,13 @@
 | Tool | Version | Install |
 |------|---------|---------|
 | Rust | ≥ 1.81 | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| wasm32 target | — | `rustup target add wasm32-unknown-unknown` |
-| stellar CLI | ≥ 0.9 | `cargo install --locked stellar-cli --features opt` |
-| .NET SDK | 9.0 | https://dotnet.microsoft.com/download |
+| wasm32 target | — | `rustup target add wasm32v1-none` |
+| stellar CLI | ≥ 30.0 | `cargo install --locked stellar-cli --features opt` |
+| .NET SDK | 9.0+ (use `DOTNET_ROLL_FORWARD=Major` on 10.0) | https://dotnet.microsoft.com/download |
 | Node.js | ≥ 22 | `nvm install 22` |
 | Angular CLI | 20.x | `npm install -g @angular/cli@20` |
-| Docker + Compose | — | For local PostgreSQL |
-| Freighter wallet | latest | Chrome/Firefox extension |
+| Docker + Compose | — | Optional (for PostgreSQL when `Persistence:Provider=Postgres`) |
+| Wallet | latest | Varial (formerly Freighter) or MetaMask Stellar support |
 
 ---
 
@@ -44,7 +44,7 @@ docker run --name frostledger-mqtt -p 1883:1883 -d eclipse-mosquitto
 
 ```bash
 # Build all contracts
-cargo build --release --target wasm32-unknown-unknown
+cargo build --release --target wasm32v1-none
 
 # Run all contract unit tests
 cargo test
@@ -59,12 +59,12 @@ cargo test -p breach-oracle
 ## 4. Deploy contracts to testnet
 
 ```bash
-# Fund a testnet account
-stellar account fund GXXX...  # or use Stellar Laboratory
+# Generate and fund a testnet identity
+stellar keys generate frostledger-testnet --network testnet --fund
 
-export DEPLOYER_SECRET=SXXX...
-./scripts/deploy_contracts.sh
-# Addresses written to .env.contracts
+export DEPLOYER_IDENTITY=frostledger-testnet
+./scripts/deploy_contracts.sh testnet
+# Addresses written to .env.contracts and wired across all 5 contracts
 ```
 
 ---
@@ -96,9 +96,9 @@ dotnet test
 
 ```bash
 cd frontend
-npm install
-ng serve
-# Frontend available at http://localhost:4200
+npm install --legacy-peer-deps
+npm run build   # production build check
+npm start       # dev server at http://localhost:4200
 ```
 
 ---

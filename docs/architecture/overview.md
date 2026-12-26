@@ -13,18 +13,20 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │                     .NET Backend (FrostLedger API)                  │
 │                                                                     │
+│  X402PaymentMiddleware (HTTP 402 agent micropayments)               │
 │  IngestController  ──→  BatchCommitService  ──→  MerkleTree        │
 │         │                      │                                    │
 │         │             AnomalyDetector                               │
 │         │           (TemperatureExcursionDetector,                  │
 │         │            flatline, gap, predictive)                     │
 │         │                      │                                    │
-│         │             AuditService                                  │
-│         │           (AuditReport, PDF export)                       │
+│         │             AuditService (AuditReport)                    │
 │         │                      │                                    │
+│         │             IFrostLedgerStore                             │
+│         │           (PostgresFrostLedgerStore / InMemory)           │
 │         └──────────┬───────────┘                                    │
 │                    │                                                │
-│            StellarClient  (stellar-dotnet-sdk)                      │
+│            SorobanStellarClient (Soroban RPC + Stellar CLI)         │
 └────────────────────┬────────────────────────────────────────────────┘
                      │  Soroban RPC / Horizon
                      ▼
@@ -54,10 +56,13 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │                   Angular 20 Frontend                               │
 │                                                                     │
-│  /manufacturer   → CreateShipmentComponent + dashboard             │
-│  /logistics      → HandoffComponent + reading upload               │
-│  /passport/:id   → PassportViewerComponent (QR landing page)       │
-│  /regulator      → AuditExportComponent + search                   │
+│  WalletService (Varial / Freighter / MetaMask) + SorobanTxService   │
+│                                                                     │
+│  /manufacturer   → CreateShipmentComponent                          │
+│  /logistics      → LogisticsHandoffComponent (Soroban XDR signing)  │
+│  /insurer        → InsurerVaultComponent (multi-asset policies)     │
+│  /passport/:id   → PassportViewerComponent (QR landing page)        │
+│  /regulator      → RegulatorAuditComponent (JSON/PDF export)        │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -43,13 +43,15 @@ IoT Sensor  ──→  .NET Backend  ──→  Merkle Batch  ──→  Soroban
 
 ## Five Soroban contracts
 
-| Contract | Responsibility |
-|----------|---------------|
-| `ShipmentRegistry` | Authoritative registry of all shipments. Status lifecycle: Registered → InTransit → Delivered / Breached / Recalled |
-| `CustodyLedger` | Two-party handoff protocol. Each handoff commits a Merkle root and requires both parties to sign |
-| `ConditionPassport` | Cryptographic commitment store. Merkle roots, batch summaries, MKT per shipment |
-| `BreachOracle` | Confirmed violations. 24-hour dispute window. Admin-resolvable. Queryable by InsuranceVault |
-| `InsuranceVault` | Parametric USDC insurance. Payout on qualifying breach — no adjuster, callable by anyone |
+All five contracts are deployed and wired on **Stellar Testnet** (see [`contracts/stellar-registry.json`](contracts/stellar-registry.json)):
+
+| Contract | Responsibility | Live Testnet Contract ID |
+|----------|---------------|--------------------------|
+| `ShipmentRegistry` | Authoritative shipment registry (`Registered` → `InTransit` → `Delivered` / `Breached` / `Recalled`) | `CAKJBN5XOZZCIJ6YVEWFFRIQ3Y3SCMEL5YYVAXIQJF3X7MKXPSADMPLO` |
+| `CustodyLedger` | Two-party handoff protocol with Merkle root commits & delegated 3PL scanner keys | `CAVNSWPESRXYKYWI4JKG63LXOP2CMIM2N2KVVBUCOBPXVK4Y6LY6H4U4` |
+| `ConditionPassport` | Merkle roots, on-chain `verify_reading`, MKT, gateway session keys & ZK-proven commits | `CDK4BCD4YUXL45RCCYWLHMCJNJMHNWOFGHXDQFBY7X32ANYV5XEBSQFP` |
+| `BreachOracle` | Confirmed violations, 24h dispute window, and permissionless ZK-proven breach reporting | `CCX5HHCUHFJIN7P637XME426OQVON7TA7BS27Y7WPDKBTCUBXWWSQ33N` |
+| `InsuranceVault` | Multi-currency parametric insurance (`USDC`/`EURC`/`PYUSD`/`YLDS`), yield & bridge adapters | `CAUAHMJCF7G7CJ2Y2KG4AAR56ASI7NGNLRIFBR3PSGZ5ZYFYT6LAISEM` |
 
 ---
 
@@ -57,16 +59,15 @@ IoT Sensor  ──→  .NET Backend  ──→  Merkle Batch  ──→  Soroban
 
 | Layer | Technology |
 |-------|-----------|
-| Smart contracts | Rust / Soroban |
-| IoT ingestion + AI anomaly detection | .NET 9 (ML.NET, ONNX) |
-| Merkle batching | Custom .NET implementation (SHA-256) |
+| Smart contracts | Rust / Soroban SDK 22.0.0 (`wasm32v1-none`) |
+| IoT ingestion + AI anomaly detection | .NET 9 (Ed25519 signature verification, excursion/flatline/gap/predictive detector) |
+| Merkle batching | Custom .NET SHA-256 binary tree + on-chain `ConditionPassport.verify_reading` |
 | MKT calculation | Arrhenius equation per USP §1079 |
-| Stellar interaction | stellar-dotnet-sdk |
-| REST API | ASP.NET Core 9, Swagger/OpenAPI |
-| Frontend | Angular 20 (standalone components, signals) |
-| Wallet integration | Freighter |
-| Database (off-chain readings) | PostgreSQL |
-| IoT protocol | MQTT (MQTTnet) + HTTP fallback |
+| Stellar interaction | Soroban JSON-RPC + Stellar CLI (`SorobanStellarClient`) |
+| REST API & Agent Payments | ASP.NET Core 9, Swagger/OpenAPI, **x402 / MPP** HTTP 402 micropayment middleware |
+| Persistence | EF Core PostgreSQL (`FrostLedgerDbContext`) + `InMemoryFrostLedgerStore` dev mode |
+| Frontend | Angular 20 (standalone components, signals, `@stellar/stellar-sdk` client-side XDR signing) |
+| Wallet integration | Varial (formerly Freighter), legacy Freighter, MetaMask Stellar support |
 
 ---
 
@@ -99,35 +100,37 @@ See [`docs/guides/regulatory-compliance.md`](docs/guides/regulatory-compliance.m
 ```
 frostledger/
 ├── contracts/                          # Soroban Rust contracts
+│   ├── stellar-registry.json           #   Contract manifest & Testnet IDs
 │   ├── shipment-registry/              #   ShipmentRegistry
 │   ├── custody-ledger/                 #   CustodyLedger
 │   ├── condition-passport/             #   ConditionPassport
 │   ├── breach-oracle/                  #   BreachOracle
-│   └── insurance-vault/               #   InsuranceVault
+│   └── insurance-vault/                #   InsuranceVault
 ├── backend/                            # .NET 9 solution
-│   ├── FrostLedger.Api/               #   ASP.NET Core REST API
-│   ├── FrostLedger.Ingestor/          #   IoT ingest + Merkle batch commit
-│   ├── FrostLedger.AnomalyDetector/   #   ML excursion + flatline + gap
-│   ├── FrostLedger.AuditService/      #   Audit report generation (PDF/JSON)
-│   ├── FrostLedger.Common/            #   Shared models, MerkleTree, MKT
-│   └── FrostLedger.Tests/             #   xUnit tests
+│   ├── FrostLedger.Api/                #   ASP.NET Core REST API + x402 middleware
+│   ├── FrostLedger.Ingestor/           #   IoT ingest, Soroban client & EF Core Postgres DbContext
+│   ├── FrostLedger.AnomalyDetector/    #   Excursion + flatline + gap + predictive detector
+│   ├── FrostLedger.AuditService/       #   Audit report generation (JSON/PDF)
+│   ├── FrostLedger.Common/             #   Shared models, MerkleTree, MKT, Ed25519 verifier
+│   └── FrostLedger.Tests/              #   xUnit tests
 ├── frontend/                           # Angular 20 SPA
 │   └── src/app/
-│       ├── core/services/             #   ApiService, WalletService (signals)
+│       ├── core/services/              #   ApiService, WalletService, SorobanTxService
 │       └── features/
-│           ├── manufacturer/          #   Shipment creation + dashboard
-│           ├── logistics/             #   Custody handoff + reading upload
-│           ├── recipient/             #   QR passport viewer
-│           └── regulator/             #   Audit export + search
+│           ├── manufacturer/           #   Shipment creation + QR label
+│           ├── logistics/              #   Custody handoff + Soroban signing
+│           ├── insurer/                #   Parametric policy underwriting (USDC/EURC/YLDS)
+│           ├── recipient/              #   QR passport viewer
+│           └── regulator/              #   Audit export + search
 ├── docs/
-│   ├── architecture/overview.md       #   System diagram + data flows
-│   ├── contracts/contract-reference.md#   Full function reference
+│   ├── architecture/overview.md        #   System diagram + data flows
+│   ├── contracts/contract-reference.md #   Full function reference
 │   └── guides/
-│       ├── development-setup.md       #   Local dev environment
-│       └── regulatory-compliance.md  #   FDA/EU GDP compliance mapping
+│       ├── development-setup.md        #   Local dev environment
+│       └── regulatory-compliance.md    #   FDA/EU GDP compliance mapping
 └── scripts/
-    ├── deploy_contracts.sh            #   Deploy all five contracts to testnet
-    └── simulate_shipment.sh           #   End-to-end demo
+    ├── deploy_contracts.sh             #   Deploy & wire all five contracts
+    └── simulate_shipment.sh            #   End-to-end signed telemetry demo
 ```
 
 ---
@@ -136,35 +139,31 @@ frostledger/
 
 ### Prerequisites
 
-- Rust + wasm32 target (`rustup target add wasm32-unknown-unknown`)
-- stellar CLI (`cargo install --locked stellar-cli --features opt`)
-- .NET 9 SDK
+- Rust + `wasm32v1-none` target (`rustup target add wasm32v1-none`)
+- Stellar CLI (`cargo install --locked stellar-cli --features opt`)
+- .NET 9 SDK (or .NET 10 SDK with `DOTNET_ROLL_FORWARD=Major`)
 - Node.js ≥ 22, Angular CLI 20
-- Docker (for local PostgreSQL)
-- Freighter browser extension
+- Docker (optional, for local PostgreSQL when `Persistence:Provider` is `Postgres`)
+- Varial (formerly Freighter) or MetaMask Stellar wallet extension
 
 ### Run locally
 
 ```bash
-# 1. Start PostgreSQL
-docker run --name frostledger-pg \
-  -e POSTGRES_USER=frostledger -e POSTGRES_PASSWORD=changeme \
-  -e POSTGRES_DB=frostledger -p 5432:5432 -d postgres:16
-
-# 2. Build and test Soroban contracts
+# 1. Build and test Soroban contracts
 cargo test
 
-# 3. Deploy contracts to testnet
-export DEPLOYER_SECRET=SXXX...
-./scripts/deploy_contracts.sh
+# 2. Deploy & wire contracts to testnet (or reuse .env.contracts)
+stellar keys generate frostledger-testnet --network testnet --fund
+export DEPLOYER_IDENTITY=frostledger-testnet
+./scripts/deploy_contracts.sh testnet
 
-# 4. Run the .NET API
-cd backend && dotnet run --project FrostLedger.Api
+# 3. Run the .NET API
+dotnet run --project backend/FrostLedger.Api --urls http://localhost:5000
 
-# 5. Run the Angular frontend
-cd frontend && npm install && ng serve
+# 4. Run the Angular frontend
+cd frontend && npm install --legacy-peer-deps && npm start
 
-# 6. Run the end-to-end demo
+# 5. Run the end-to-end signed telemetry demo
 ./scripts/simulate_shipment.sh
 ```
 
